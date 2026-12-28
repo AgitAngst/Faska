@@ -1,0 +1,33 @@
+schema: spec-driven
+
+context: |
+  Language: Russian
+  All artifacts must be written in Russian.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Project: F3D UI, a read-only desktop viewer for local 3D models. First target:
+  Windows x64, Rust, anvil-gpui (gpui-kit-v0.2.0), libf3d 3.5.0 via its C API.
+  The UI owns commands and presentation; the renderer owns the graphics context,
+  scene and camera. Embedding OpenGL in the GPUI window still needs a live test.
+  Roadmap: SPEC.md. Current state: HANDOFF.md. Documentation: docs/README.md.
+  Approved layout and common UI rules: docs/ui-guideline.md.
+
+  Owner rules:
+  - Plan and validate the change first. Start implementation only after approval.
+  - Use Anvil components, Russian and English, light, dark and system themes;
+    support keyboard navigation and accessible names. Use explicit info buttons.
+  - Console output, logs and detailed changelogs are in English; comments are in Russian.
+  - No new dependencies or downloads without explicit permission. Use demo data for checks.
+  - Initial version 0.1.0. Each new stage increments the current minor version and
+    resets the patch (0.9.x becomes 1.0.0). Fixes increment the patch. Build = commit count.
+  - Include tests and corresponding documentation changes in each group of tasks.
+    Keep approval of a design separate from verification of a running program.
+  - No publication, release, tag or CI run without the owner's authorization.
+
+rules:
+  specs:
+    - Describe observable results, including failure and recovery paths.
+  design:
+    - Separate confirmed SDK capabilities, hypotheses to test and measured results.
+  tasks:
+    - State how to verify each task and leave unverified work unchecked.
