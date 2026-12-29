@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.3.0
+
+Inspect mode adds material and lighting controls to the existing viewer. The changes apply to
+the current model and subsequent files for the rest of the session. Models, textures and
+material files remain read-only.
+
+### Added
+
+- The **Inspect** tab replaces the orientation cube with a 260-pixel side panel. The viewport
+  still responds to orbit, pan, zoom, surface focus and standard view shortcuts. The toolbar,
+  thumbnail strip and **Model only** command remain available.
+- **Original** shows the file's materials. **Clay** uses matte grey shading, removes colour,
+  emissive, normal and material textures, overrides metalness and roughness, and suppresses
+  emission, unlit shading and vertex colours.
+- Independent **Edges** and **Floor grid** switches and a **Light intensity** slider from 0 to 2
+  (default 1.25). Arrow keys change the value by 0.05, Page Up/Down by 0.25, and Home/End
+  select the limits. Each setting has its own expandable explanation in Russian and English.
+- **Model info** shows the displayed file's name, format, size and full path. Long names and
+  paths wrap inside the panel. The full path can be copied. Keyboard navigation scrolls the
+  relevant setting or the copy button into view.
+- **Home view** resets the camera. **Reset inspection settings** restores the file's materials,
+  turns off edges and the grid, and resets the light. Both commands stay visible while scrolling.
+
+### Changed
+
+- The render thread updates only the F3D options that changed during interaction. It applies
+  the full set before loading each model. Thumbnails keep their own materials and lighting;
+  their initial light setup now runs under the shared F3D lock.
+- Switching from Clay to Original reloads the displayed file through the existing asynchronous
+  load queue. This preserves the camera, projection, orbit centre, home view and undo history.
+  The viewer checks file access before clearing the scene. If a read fails after that point,
+  it tries to restore the previous model, camera and inspection settings.
+- Surface picking temporarily disables the uniform colour map and floor grid so the depth
+  pass measures the model alone. Both options are restored before the next visible frame.
+- The keyboard help includes Inspect and fits the minimum window size.
+
+### Verification
+
+- Local checks passed: formatting, 27 unit tests, Windows and Linux clippy, and all five
+  WGL tests run separately on Windows with F3D 3.5.0.
+- Added tests for material transitions and localised file details. New WGL tests use a GLB
+  with an embedded texture and OBJ fixtures, including one with external MTL and PNG files.
+  They cover pixel-exact restoration, orthographic scale, picking, lighting, edges, the grid,
+  missing-file recovery and source file contents.
+- Checked the running window in Russian and English, in both light and dark themes, at
+  1440 × 900 and 1040 × 640 logical pixels. Compared camera traces, rendered frames and
+  source file checksums before and after inspection.
+- Verified that skipping ahead while a large GLB reloads discards the superseded result
+  and shows the last requested file with the pinned camera and selected settings.
+
+### Known limitations
+
+- F3D 3.5 cannot restore an existing object's materials by resetting options alone. Reloading
+  a large file may take time and uses the file's current contents on disk. On Windows the
+  GLB reader may keep a file open and prevent renaming it while it is loaded.
+- Model info is limited to file details. The F3D 3.5 C API does not expose geometry counts.
+  Material overrides were checked on GLB, OBJ and STL; other readers may behave differently.
+
 ## 0.2.0
 
 Second stage: the Folder mode from the approved mockup — browse a folder by real thumbnails

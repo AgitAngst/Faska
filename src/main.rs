@@ -14,7 +14,7 @@ mod wgl;
 mod worker;
 
 #[cfg(windows)]
-use f3d_ui::{camera, cube, files, util};
+use f3d_ui::{camera, cube, files, inspect, util};
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {

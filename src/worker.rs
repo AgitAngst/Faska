@@ -4,6 +4,7 @@
 
 use crate::camera::CamState;
 use crate::f3d::{Api, Engine};
+use crate::inspect::Appearance;
 use crate::wgl::GlWindow;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
@@ -17,9 +18,19 @@ use std::time::{Duration, Instant};
 pub struct Request {
     pub seq: u64,
     pub path: PathBuf,
-    pub pin: Option<CamState>,
-    pub orthographic: bool,
+    pub view: LoadView,
+    pub appearance: Appearance,
     pub start: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum LoadView {
+    Open {
+        pin: Option<CamState>,
+        orthographic: bool,
+    },
+    /// Снимок из интерфейса: последняя команда камеры могла ещё не попасть в кадр.
+    RestoreMaterial(CamState),
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +58,7 @@ pub enum Cmd {
     Resize { x: i32, y: i32, w: i32, h: i32 },
     SetVisible(bool),
     SetBackground([f64; 3]),
+    Appearance(Appearance),
     Pick { seq: u64, revision: u64, x: i32, y: i32, size: (i32, i32) },
     Shutdown,
 }
@@ -58,6 +70,7 @@ pub enum Evt {
     Loaded {
         seq: u64,
         scene: Scene,
+        restored_material: bool,
     },
     Fitted {
         seq: u64,
@@ -69,6 +82,7 @@ pub enum Evt {
         path: PathBuf,
         error: LoadError,
         retained: Option<Scene>,
+        appearance: Appearance,
     },
     Picked {
         seq: u64,
@@ -214,24 +228,38 @@ fn inspect(path: &Path, engine: &Engine) -> Result<u64, LoadError> {
 
 /// До вызова present загруженная модель остаётся кандидатом. Даже если
 /// следующая загрузка не удастся, возвращаться надо к показанной модели.
-fn prepare(engine: &Engine, req: &Request, resident: &mut bool) -> Result<Scene, LoadError> {
-    let bytes = inspect(&req.path, engine)?;
-    *resident = false;
-    engine.clear_scene();
-    if !engine.add_file(&req.path) {
-        return Err(LoadError::Damaged);
-    }
-    let home = engine.home(req.orthographic);
-    let state = home.for_file(req.pin);
+fn prepare(engine: &Engine, req: &Request, resident: &mut bool, shown: Option<&Scene>) -> Result<Scene, LoadError> {
+    let mut load = || {
+        let bytes = inspect(&req.path, engine)?;
+        *resident = false;
+        if !engine.load_model(&req.path, req.appearance) {
+            return Err(LoadError::Damaged);
+        }
+        Ok(bytes)
+    };
+    let (bytes, home, state) = match req.view {
+        LoadView::Open { pin, orthographic } => {
+            let bytes = load()?;
+            let home = engine.home(orthographic);
+            (bytes, home, home.for_file(pin))
+        }
+        LoadView::RestoreMaterial(state) => {
+            // Проверяем, что восстанавливаем показанный файл, до очистки сцены.
+            let scene = shown.filter(|s| s.path == req.path).ok_or(LoadError::Unavailable)?;
+            (load()?, scene.home, state)
+        }
+    };
     engine.apply_state(&state);
     Ok(Scene { path: req.path.clone(), bytes, state, home })
 }
 
-fn restore(engine: &Engine, scene: &Scene) -> bool {
-    engine.clear_scene();
-    if !engine.add_file(&scene.path) {
+fn restore(engine: &Engine, scene: &mut Scene, appearance: Appearance) -> bool {
+    // При откате файл читается заново: его размер мог измениться на диске.
+    let Ok(bytes) = inspect(&scene.path, engine) else { return false };
+    if !engine.load_model(&scene.path, appearance) {
         return false;
     }
+    scene.bytes = bytes;
     engine.apply_state(&scene.state);
     true
 }
@@ -280,7 +308,6 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
     let engine = {
         let _guard = crate::f3d::f3d_lock();
         let engine = Engine::create_external_wgl(Api::load()?).ok_or("Cannot create F3D engine with external WGL")?;
-        engine.set_light_intensity(1.25);
         let _ = tx.send(Evt::Version(engine.version()));
         let _ = tx.send(Evt::Readers(engine.reader_extensions()));
         engine
@@ -291,6 +318,7 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
     let mut waiting: Option<Request> = None;
     let mut resident = false;
     let mut active = 0;
+    let mut appearance = Appearance::default();
     let mut size = (0, 0);
     let mut rect = [0; 4];
     let mut visible = true;
@@ -330,11 +358,21 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
                     engine.set_background(rgb);
                     dirty = true;
                 }
-                Cmd::Camera { seq, state } if seq == active && latest.is(seq) => {
+                Cmd::Appearance(next) => {
+                    engine.apply_appearance(next);
+                    appearance = next;
+                    trace.log("appearance", active, format_args!("{appearance:?}"));
+                    dirty = true;
+                }
+                Cmd::Camera { seq, state } if seq == active => {
                     if let Some(scene) = &mut shown {
+                        // Камера нужна и при откате новой загрузки, если запрос
+                        // пришёл в одной пачке с последним движением.
                         scene.state = state;
-                        engine.apply_state(&state);
-                        dirty = true;
+                        if resident {
+                            engine.apply_state(&state);
+                            dirty = true;
+                        }
                     }
                 }
                 Cmd::Fit { seq, revision } if seq == active && latest.is(seq) => {
@@ -376,8 +414,9 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
             if !latest.is(seq) {
                 continue;
             }
-            trace.log("load", seq, format_args!(""));
-            let candidate = prepare(&engine, &req, &mut resident);
+            let restored_material = matches!(req.view, LoadView::RestoreMaterial(_));
+            trace.log("load", seq, format_args!("restore_material={restored_material} {:?}", req.appearance));
+            let candidate = prepare(&engine, &req, &mut resident, shown.as_ref());
             if !latest.is(seq) {
                 trace.log("discard", seq, format_args!(""));
                 continue;
@@ -389,13 +428,14 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
                         None => continue,
                         Some(true) => {
                             active = seq;
+                            appearance = req.appearance;
                             resident = true;
                             dirty = false;
                             trace.frame(seq, size, scene.state);
                             trace.log("loaded", seq, format_args!("elapsed_us={}", req.start.elapsed().as_micros()));
                             shown = Some(scene.clone());
                             latest.publish(seq, || {
-                                let _ = tx.send(Evt::Loaded { seq, scene });
+                                let _ = tx.send(Evt::Loaded { seq, scene, restored_material });
                             });
                             continue;
                         }
@@ -405,8 +445,8 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
                 Ok(_) => LoadError::Render,
                 Err(error) => error,
             };
-            if !resident && let Some(scene) = &shown {
-                resident = restore(&engine, scene);
+            if !resident && let Some(scene) = &mut shown {
+                resident = restore(&engine, scene, appearance);
                 if !resident {
                     shown = None;
                 }
@@ -418,7 +458,7 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
             active = seq;
             trace.log("failed", seq, format_args!("error={error:?} retained={resident}"));
             latest.publish(seq, || {
-                let _ = tx.send(Evt::Failed { seq, path: req.path, error, retained: shown.clone() });
+                let _ = tx.send(Evt::Failed { seq, path: req.path, error, retained: shown.clone(), appearance });
             });
         }
         if dirty
@@ -450,6 +490,59 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Requires a Windows desktop with WGL and F3D 3.5"]
+    fn material_reload_keeps_the_resident_scene_on_missing_file() {
+        let _guard = crate::f3d::f3d_lock();
+        let dir = std::env::temp_dir().join(format!("f3d-ui-reload-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("plate.obj");
+        let model = "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nf 1 2 3 4\n";
+        std::fs::write(&path, model).unwrap();
+        let window = GlWindow::new(0, 320, 180, None).unwrap();
+        let engine = Engine::create_external_wgl(Api::load().unwrap()).unwrap();
+        engine.set_size(320, 180);
+        let clay = Appearance { clay: true, edges: true, light: 0.75, ..Appearance::default() };
+        let mut req = Request {
+            seq: 1,
+            path: path.clone(),
+            view: LoadView::Open { pin: None, orthographic: false },
+            appearance: clay,
+            start: Instant::now(),
+        };
+        let mut resident = false;
+        let mut scene = prepare(&engine, &req, &mut resident, None).unwrap();
+        scene.state.orbit(18.0, -11.0);
+        engine.apply_state(&scene.state);
+        let frame = || engine.render_rgba(320, 180).unwrap().2;
+        let before = frame();
+        resident = true;
+
+        // Имитируем исчезновение только созданной для этого теста модели.
+        std::fs::remove_file(&path).unwrap();
+        req.view = LoadView::RestoreMaterial(scene.state);
+        req.appearance = Appearance::default();
+        assert_eq!(prepare(&engine, &req, &mut resident, Some(&scene)).unwrap_err(), LoadError::Missing);
+        assert!(resident);
+        assert!(frame() == before, "A failed preflight must leave the displayed frame intact");
+
+        // После возврата файла сохраняются оба ракурса. Откат к глине
+        // восстанавливает кадр и обновляет сведения о перечитанном файле.
+        let replacement = format!("{model}# updated\n");
+        std::fs::write(&path, &replacement).unwrap();
+        let original = prepare(&engine, &req, &mut resident, Some(&scene)).unwrap();
+        assert_eq!(original.home, scene.home);
+        assert_eq!(original.state, scene.state);
+        assert!(frame() != before);
+        assert!(restore(&engine, &mut scene, clay));
+        assert_eq!(scene.bytes, replacement.len() as u64);
+        assert!(frame() == before, "Rollback must restore the previous camera and material");
+        drop(engine);
+        drop(window);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), replacement);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_latest_load_can_publish_a_frame_or_error() {

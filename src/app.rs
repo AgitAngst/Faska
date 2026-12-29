@@ -1,18 +1,20 @@
-//! Состояние окна «Просмотр», команды и обработка результатов потока F3D.
+//! Состояние окна и его режимов, команды и обработка результатов потока F3D.
 
 mod text;
 mod view;
 
 use crate::camera::{CamState, Gesture, History, V3, standard_view};
 use crate::files;
+use crate::inspect::Appearance;
 use crate::thumbs::{MAX_THUMBS, ThumbService};
-use crate::worker::{Cmd, Evt, InputEvent, LoadError, MouseButton, Request, Scene, WorkerHandle};
+use crate::worker::{Cmd, Evt, InputEvent, LoadError, LoadView, MouseButton, Request, Scene, WorkerHandle};
 use anvil_gpui::a11y::tab_stop_handle;
 use anvil_gpui::gpui::prelude::*;
 use anvil_gpui::gpui::{
-    Bounds, ElementId, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels, Rgba, Subscription, Window,
+    Bounds, ElementId, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels, Rgba, ScrollHandle, Subscription,
+    Window,
 };
-use anvil_gpui::{DialogState, KitSettings, Lang, RasterIcon, TextInput, install_key_guard};
+use anvil_gpui::{DialogState, KitSettings, Lang, RasterIcon, SliderState, TextInput, install_key_guard};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,6 +34,15 @@ enum LoadState {
 pub(super) enum Mode {
     View,
     Folder,
+    Inspect,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InspectKind {
+    Appearance,
+    Edges,
+    Grid,
+    Light,
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +70,10 @@ pub struct Viewer {
     siblings: Vec<PathBuf>,
     folder_entries: Vec<files::Entry>,
     mode: Mode,
+    appearance: Appearance,
+    inspect_info: Option<InspectKind>,
+    inspect_scroll: ScrollHandle,
+    slider_state: SliderState,
     ribbon: bool,
     query: String,
     folder_sel: usize,
@@ -140,6 +155,10 @@ impl Viewer {
             siblings: Vec::new(),
             folder_entries: Vec::new(),
             mode: Mode::View,
+            appearance: Appearance::default(),
+            inspect_info: None,
+            inspect_scroll: ScrollHandle::default(),
+            slider_state: SliderState::new(),
             ribbon: true,
             query: String::new(),
             folder_sel: 0,
@@ -193,6 +212,7 @@ impl Viewer {
             })
             .unwrap_or(true)
         });
+        view.track_inspect_focus(window, cx);
         window.focus(&view.focus[view::VIEWPORT], cx);
         spawn_events(inbox, cx);
         if let Some(path) = initial {
@@ -207,7 +227,7 @@ impl Viewer {
     }
 
     fn can_navigate(&self) -> bool {
-        self.mode == Mode::View
+        self.mode != Mode::Folder
             && self.scene.is_some()
             && self.load != LoadState::Loading
             && !self.help.is_open()
@@ -225,7 +245,7 @@ impl Viewer {
 
     fn update_visibility(&self) {
         self.worker.send(Cmd::SetVisible(
-            self.mode == Mode::View && !self.help.is_open() && !self.selecting && self.fatal.is_none(),
+            self.mode != Mode::Folder && !self.help.is_open() && !self.selecting && self.fatal.is_none(),
         ));
     }
 
@@ -270,6 +290,13 @@ impl Viewer {
     }
 
     fn request_load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let state = self.scene.as_ref().map(|scene| scene.state);
+        let view =
+            LoadView::Open { pin: state.filter(|_| self.pin), orthographic: state.is_some_and(|cam| cam.orthographic) };
+        self.start_load(path, view, cx);
+    }
+
+    fn start_load(&mut self, path: PathBuf, view: LoadView, cx: &mut Context<Self>) {
         let start = Instant::now();
         let path = std::path::absolute(&path).unwrap_or(path);
         self.seq += 1;
@@ -277,14 +304,7 @@ impl Viewer {
         self.index_folder(&path, cx);
         self.requested = Some(path.clone());
         self.load = LoadState::Loading;
-        let state = self.scene.as_ref().map(|scene| scene.state);
-        self.worker.send(Cmd::Load(Request {
-            seq: self.seq,
-            path,
-            pin: state.filter(|_| self.pin),
-            orthographic: state.is_some_and(|cam| cam.orthographic),
-            start,
-        }));
+        self.worker.send(Cmd::Load(Request { seq: self.seq, path, view, appearance: self.appearance, start }));
         cx.notify();
     }
 
@@ -328,11 +348,12 @@ impl Viewer {
         self.mode = mode;
         match mode {
             Mode::Folder => {
+                self.only = false;
                 self.reset_folder_selection();
                 self.queue_thumbnails();
                 window.focus(&self.search_focus, cx);
             }
-            Mode::View => window.focus(&self.focus[view::VIEWPORT], cx),
+            Mode::View | Mode::Inspect => window.focus(&self.focus[view::VIEWPORT], cx),
         }
         self.update_visibility();
         cx.notify();
@@ -503,8 +524,25 @@ impl Viewer {
         }
     }
 
+    /// Для возврата материала используем обычную очередь загрузки: в ней уже
+    /// есть индикатор, отмена устаревших запросов и восстановление после ошибки.
+    fn set_appearance(&mut self, next: Appearance, window: &mut Window, cx: &mut Context<Self>) {
+        if self.appearance == next || !self.can_navigate() {
+            return;
+        }
+        let reload = self.appearance.needs_reload(next);
+        self.appearance = next;
+        if reload && let Some(scene) = &self.scene {
+            window.focus(&self.focus[view::VIEWPORT], cx);
+            self.start_load(scene.path.clone(), LoadView::RestoreMaterial(scene.state), cx);
+        } else {
+            self.worker.send(Cmd::Appearance(next));
+            cx.notify();
+        }
+    }
+
     fn toggle_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode != Mode::View {
+        if self.mode == Mode::Folder {
             return;
         }
         self.invalidate_navigation();
@@ -659,18 +697,21 @@ impl Viewer {
                     }
                 }
                 Evt::Version(v) => self.version = v,
-                Evt::Loaded { seq, scene } if seq == self.seq => {
+                Evt::Loaded { seq, scene, restored_material } if seq == self.seq => {
                     changed = false;
                     self.scene = Some(scene);
-                    self.history.clear();
+                    if !restored_material {
+                        self.history.clear();
+                    }
                     self.load = LoadState::Ready;
                 }
-                Evt::Failed { seq, path, error, retained } if seq == self.seq => {
+                Evt::Failed { seq, path, error, retained, appearance } if seq == self.seq => {
                     changed = false;
                     if self.scene.as_ref().map(|s| &s.path) != retained.as_ref().map(|s| &s.path) {
                         self.history.clear();
                     }
                     self.scene = retained;
+                    self.appearance = appearance;
                     self.requested = Some(path);
                     self.load = LoadState::Error(error);
                 }
@@ -778,6 +819,9 @@ impl Viewer {
             self.open_dialog(cx);
         } else if key.key == "escape" && self.only {
             self.toggle_only(window, cx);
+        } else if key.key == "escape" && self.mode == Mode::Inspect && self.inspect_info.take().is_some() {
+            window.focus(&self.focus[view::VIEWPORT], cx);
+            cx.notify();
         } else if key.key == "escape" && self.info {
             self.info = false;
             window.focus(&self.focus[view::VIEWPORT], cx);

@@ -1,29 +1,44 @@
 //! Окно Anvil. Интерактивные элементы вынесены за границы нативной поверхности.
 
 use super::{
-    LoadState, Mode, Viewer,
+    InspectKind, LoadState, Mode, Viewer,
     text::{self, Text},
 };
 use crate::camera::{self, CamState};
 use crate::cube::{CubeFace, hit_face, visible_faces};
+use crate::inspect::{Appearance, model_rows};
 use crate::util::human_size;
 use crate::worker::Cmd;
 use anvil_gpui::gpui::prelude::*;
 use anvil_gpui::gpui::{
-    AccessibleAction, Div, ElementId, ExternalPaths, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
-    ObjectFit, PathBuilder, Pixels, Point, Rgba, Role, StyledImage, Window, canvas, div, img, point, px,
+    AccessibleAction, ClipboardItem, Div, ElementId, ExternalPaths, FocusHandle, Hsla, KeyDownEvent, MouseButton,
+    MouseDownEvent, ObjectFit, PathBuilder, Pixels, Point, Rgba, Role, StyledImage, Window, canvas, div, img, point,
+    px,
 };
 use anvil_gpui::palette::ensure_contrast;
 use anvil_gpui::{
     Button, Dialog, Icon, IconButton, Kind, KitSettings, Lang, Mono, Note, Palette, RasterIcon, Segmented,
-    SegmentedOption, Spinner, TabOption, Tabs, ThemeChoice, Title, Toggle, sizes, typography,
+    SegmentedOption, Slider, Spinner, Switch, TabOption, Tabs, ThemeChoice, Title, Toggle, sizes, typography,
 };
 use std::path::Path;
 
 pub(super) const VIEWPORT: usize = 0;
 pub(super) const FOLDER: usize = 28;
-pub(super) const FOCUS_COUNT: usize = 30;
 const CLOSE_HELP: usize = 25;
+const INSPECT_TAB: usize = 30;
+const ORIGINAL: usize = 31;
+const CLAY: usize = 32;
+const EDGES: usize = 33;
+const GRID: usize = 34;
+const LIGHT: usize = 35;
+const INFO_APPEARANCE: usize = 36;
+const INFO_EDGES: usize = 37;
+const INFO_GRID: usize = 38;
+const INFO_LIGHT: usize = 39;
+const INSPECT_HOME: usize = 40;
+const INSPECT_RESET: usize = 41;
+const COPY_PATH: usize = 42;
+pub(super) const FOCUS_COUNT: usize = COPY_PATH + 1;
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".", env!("F3D_UI_BUILD"));
 const CUBE_SIDE: f64 = 52.0;
 const CUBE_BOX: f32 = 96.0;
@@ -114,12 +129,24 @@ impl Viewer {
                     p,
                     "mode",
                     t.modes,
-                    vec![TabOption::new(t.view), TabOption::new(t.folder)],
-                    if self.mode == Mode::View { 0 } else { 1 },
+                    vec![TabOption::new(t.view), TabOption::new(t.folder), TabOption::new(t.inspect)],
+                    match self.mode {
+                        Mode::View => 0,
+                        Mode::Folder => 1,
+                        Mode::Inspect => 2,
+                    },
                 )
-                .focus_handles(vec![self.h(26), self.h(27)])
+                .focus_handles(vec![self.h(26), self.h(27), self.h(INSPECT_TAB)])
                 .on_select(cx, |this, idx, window, cx| {
-                    this.set_mode(if idx == 0 { Mode::View } else { Mode::Folder }, window, cx);
+                    this.set_mode(
+                        match idx {
+                            0 => Mode::View,
+                            1 => Mode::Folder,
+                            _ => Mode::Inspect,
+                        },
+                        window,
+                        cx,
+                    );
                 }),
             )
             .child(div().flex_1())
@@ -566,6 +593,216 @@ impl Viewer {
         )
     }
 
+    /// В маленьком окне Tab прокручивает панель до строки, получившей фокус.
+    pub(super) fn track_inspect_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let groups: &[(Option<InspectKind>, &[usize])] = &[
+            (Some(InspectKind::Appearance), &[INFO_APPEARANCE, ORIGINAL, CLAY]),
+            (Some(InspectKind::Edges), &[EDGES, INFO_EDGES]),
+            (Some(InspectKind::Grid), &[GRID, INFO_GRID]),
+            (Some(InspectKind::Light), &[INFO_LIGHT, LIGHT]),
+            (None, &[COPY_PATH]),
+        ];
+        for &(kind, handles) in groups {
+            for &index in handles {
+                cx.on_focus(&self.focus[index], window, move |this, window, cx| {
+                    if window.last_input_was_keyboard() {
+                        if let Some(field) = kind {
+                            this.inspect_scroll.scroll_to_item(field as usize);
+                        } else {
+                            // Сведения могут быть выше области прокрутки. Кнопка — в самом низу.
+                            this.inspect_scroll.scroll_to_bottom();
+                        }
+                        // Фокус приходит в конце отрисовки. Прокрутке нужен ещё один кадр.
+                        cx.on_next_frame(window, |_, _, cx| cx.notify());
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn inspect_field(
+        &self,
+        p: Palette,
+        t: &Text,
+        kind: InspectKind,
+        control: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> Div {
+        let (id, label, details, explanation, focus) = match kind {
+            InspectKind::Appearance => {
+                ("info-appearance", Some(t.appearance), t.details_appearance, t.appearance_info, INFO_APPEARANCE)
+            }
+            InspectKind::Edges => ("info-edges", None, t.details_edges, t.edges_info, INFO_EDGES),
+            InspectKind::Grid => ("info-grid", None, t.details_grid, t.grid_info, INFO_GRID),
+            InspectKind::Light => ("info-light", Some(t.light_setting), t.details_light, t.light_info, INFO_LIGHT),
+        };
+        let info = IconButton::new(p, id, Icon::Info, details).focus(self.h(focus)).on_click(cx, move |this, _, cx| {
+            this.inspect_info = (this.inspect_info != Some(kind)).then_some(kind);
+            if this.inspect_info.is_some() {
+                this.inspect_scroll.scroll_to_item(kind as usize);
+            }
+            cx.notify();
+        });
+        let mut group = div().w_full().flex_none().flex().flex_col().gap(px(sizes::GAP_Y));
+        group = if let Some(label) = label {
+            group.child(row().child(div().flex_1().child(label)).child(info)).child(control)
+        } else {
+            group.child(row().child(div().flex_1().child(control)).child(info))
+        };
+        if self.inspect_info == Some(kind) {
+            group = group.child(Note::new(p, "inspect-explanation", explanation));
+        }
+        group
+    }
+
+    fn model_info(&self, p: Palette, t: &Text, en: bool, cx: &Context<Self>) -> Div {
+        let info = div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(sizes::GAP_Y))
+            .pt(px(sizes::SIDE_PAD_Y))
+            .mt(px(sizes::GAP_Y))
+            .border_t_1()
+            .border_color(p.border)
+            .child(Title::sized(p, "model-info-title", t.model_info, typography::DIALOG_TITLE.size));
+        let Some(scene) = &self.scene else {
+            return info.child(Note::new(p, "inspect-empty", t.inspect_empty));
+        };
+        let [name, format, size, path] = model_rows(&scene.path, scene.bytes, en);
+        // Длинная всплывающая подсказка ушла бы под нативную сцену.
+        // Внутри панели показываем имя и путь целиком, с переносами.
+        let field = |id: &'static str, label, value: String| {
+            div()
+                .min_w(px(0.0))
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(Note::new(p, id, label))
+                .child(Mono::at(p, format!("{id}-value").into(), value).color(p.text))
+        };
+        info.child(row().child(field("info-name", t.name_label, name)))
+            .child(row().child(field("info-format", t.format_label, format)).child(field(
+                "info-size",
+                t.size_label,
+                size,
+            )))
+            .child(row().items_end().child(field("info-path", t.path_label, path)).child(
+                IconButton::new(p, "copy-path", Icon::Copy, t.copy_path).focus(self.h(COPY_PATH)).on_click(
+                    cx,
+                    |this, _, cx| {
+                        if let Some(scene) = &this.scene {
+                            cx.write_to_clipboard(ClipboardItem::new_string(scene.path.display().to_string()));
+                        }
+                    },
+                ),
+            ))
+    }
+
+    fn inspect_panel(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> impl IntoElement {
+        let en = lang == Lang::En;
+        let ready = self.can_navigate();
+        let appearance = self.appearance;
+        let material = Segmented::new(
+            p,
+            "appearance",
+            t.appearance,
+            vec![
+                SegmentedOption::new(false, t.original_view).disabled(!ready),
+                SegmentedOption::new(true, t.clay).disabled(!ready),
+            ],
+            appearance.clay,
+        )
+        .full(true)
+        .focus_handles(vec![self.h(ORIGINAL), self.h(CLAY)])
+        .on_change(cx, |this, clay, w, cx| this.set_appearance(Appearance { clay, ..this.appearance }, w, cx));
+        let edges = Switch::new(p, "inspect-edges", t.edges, appearance.edges)
+            .focus(self.h(EDGES))
+            .disabled(!ready)
+            .on_click(cx, |this, w, cx| {
+                this.set_appearance(Appearance { edges: !this.appearance.edges, ..this.appearance }, w, cx);
+            });
+        let grid = Switch::new(p, "inspect-grid", t.floor_grid, appearance.grid)
+            .focus(self.h(GRID))
+            .disabled(!ready)
+            .on_click(cx, |this, w, cx| {
+                this.set_appearance(Appearance { grid: !this.appearance.grid, ..this.appearance }, w, cx);
+            });
+        let number = format!("{:.2}", appearance.light);
+        let light = Slider::new(p, "inspect-light", t.light_setting, appearance.light as f32, 0.0..=2.0)
+            .step(0.05)
+            .page(0.25)
+            .text(if en { number } else { number.replace('.', ",") })
+            .focus(self.h(LIGHT))
+            .state(self.slider_state.clone())
+            .disabled(!ready)
+            .on_change(cx, |this, value, w, cx| {
+                this.set_appearance(Appearance { light: f64::from(value), ..this.appearance }, w, cx);
+            });
+        // Anvil рисует рамку клавиатурного фокуса снаружи дорожки.
+        let light = div().pl(px(sizes::FOCUS_RING_W)).pb(px(sizes::FOCUS_RING_W)).child(light);
+        let fields = div()
+            .id("inspect-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(sizes::GAP_Y))
+            .overflow_y_scroll()
+            .track_scroll(&self.inspect_scroll)
+            .child(self.inspect_field(p, t, InspectKind::Appearance, material, cx))
+            .child(self.inspect_field(p, t, InspectKind::Edges, edges, cx))
+            .child(self.inspect_field(p, t, InspectKind::Grid, grid, cx))
+            .child(self.inspect_field(p, t, InspectKind::Light, light, cx))
+            .child(self.model_info(p, t, en, cx));
+        // Обе команды остаются видимыми даже при раскрытом пояснении.
+        let actions = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(sizes::GAP_Y))
+            .border_t_1()
+            .border_color(p.border)
+            .pt(px(sizes::GAP_Y))
+            .child(
+                Button::secondary(p, "inspect-home", t.home_hint)
+                    .label(t.inspect_home)
+                    .focus(self.h(INSPECT_HOME))
+                    .disabled(!ready)
+                    .on_click(cx, |this, _, cx| this.go_home(cx)),
+            )
+            .child(
+                Button::ghost(p, "inspect-reset", t.reset_inspect)
+                    .focus(self.h(INSPECT_RESET))
+                    .disabled(!ready || appearance == Appearance::default())
+                    .on_click(cx, |this, w, cx| {
+                        w.focus(&this.focus[VIEWPORT], cx);
+                        this.set_appearance(Appearance::default(), w, cx);
+                    }),
+            );
+        div()
+            .id("inspect-panel")
+            .role(Role::Region)
+            .aria_label(t.inspect)
+            .w(px(sizes::SIDE_PANEL_W))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(sizes::GAP_Y))
+            .px(px(sizes::SIDE_PAD_X))
+            .py(px(sizes::SIDE_PAD_Y))
+            .bg(p.surface)
+            .border_l_1()
+            .border_color(p.border)
+            .child(Title::sized(p, "inspect-title", t.inspect, typography::DIALOG_TITLE.size))
+            .child(fields)
+            .child(actions)
+    }
+
     fn folder_toolbar(&self, p: Palette, t: &Text, cx: &Context<Self>) -> impl IntoElement {
         let mut folder_label = div().min_w(px(0.0)).flex_1().overflow_hidden();
         match &self.folder {
@@ -821,6 +1058,7 @@ impl Viewer {
             (t.open, "Ctrl+O"),
             (t.browse, "← / →"),
             (t.search, "Ctrl+F"),
+            (t.inspect_hint, t.inspect),
             (t.folder_select, "↑↓←→ / Enter"),
             (t.pin, "P"),
             (t.orbit, t.drag),
@@ -836,7 +1074,7 @@ impl Viewer {
             (t.restore, "Esc"),
         ] {
             rows = rows.child(
-                row().py(px(2.0)).child(div().flex_1().text_color(p.text).child(name)).child(
+                row().child(div().flex_1().text_color(p.text).child(name)).child(
                     div()
                         .rounded(px(sizes::RADIUS_SMALL))
                         .px(px(8.0))
@@ -898,12 +1136,12 @@ impl Render for Viewer {
             }));
         if !self.only {
             root = root.child(self.header(p, t, settings, cx));
-            if self.mode == Mode::View {
-                root = root.child(self.toolbar(p, t, cx));
-            } else {
+            if self.mode == Mode::Folder {
                 root = root.child(self.folder_toolbar(p, t, cx));
+            } else {
+                root = root.child(self.toolbar(p, t, cx));
             }
-            if self.info && self.mode == Mode::View {
+            if self.info && self.mode != Mode::Folder {
                 root = root.child(
                     div()
                         .flex_none()
@@ -919,19 +1157,21 @@ impl Render for Viewer {
         if let Some(notice) = self.notice(p, t, cx) {
             root = root.child(notice);
         }
-        if self.mode == Mode::View {
+        if self.mode == Mode::Folder {
+            root = root.child(self.folder_grid(p, t, settings.language, cx));
+        } else {
             let mut content = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row().child(self.viewport(p, t, cx));
-            if !self.only
-                && let Some(scene) = &self.scene
-            {
-                content = content.child(self.orientation(p, t, scene.state, cx));
+            if !self.only {
+                if self.mode == Mode::Inspect {
+                    content = content.child(self.inspect_panel(p, t, settings.language, cx));
+                } else if let Some(scene) = &self.scene {
+                    content = content.child(self.orientation(p, t, scene.state, cx));
+                }
             }
             root = root.child(content);
             if !self.only && self.ribbon && self.folder_entries.len() > 1 {
                 root = root.child(self.ribbon(p, t, settings.language, cx));
             }
-        } else {
-            root = root.child(self.folder_grid(p, t, settings.language, cx));
         }
         if !self.only {
             root = root.child(self.status(p, t, settings.language, cx));

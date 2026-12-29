@@ -4,6 +4,7 @@
 //! владеющего GL-контекстом. Заголовки — `include/f3d/*_c_api.h` из SDK.
 
 use crate::camera::CamState;
+use crate::inspect::Appearance;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -85,6 +86,8 @@ type FnImgContent = unsafe extern "C" fn(*mut c_void) -> *const u8;
 type FnOptBool = unsafe extern "C" fn(*mut c_void, *const c_char, c_int);
 type FnOptDouble = unsafe extern "C" fn(*mut c_void, *const c_char, f64);
 type FnOptVec = unsafe extern "C" fn(*mut c_void, *const c_char, *const f64, usize);
+type FnOptStr = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
+type FnOptReset = unsafe extern "C" fn(*mut c_void, *const c_char);
 type FnReaders = unsafe extern "C" fn(*mut c_int) -> *mut ReaderInfo;
 type FnFreePtr = unsafe extern "C" fn(*mut c_void);
 type FnCamZoom = unsafe extern "C" fn(*mut c_void, f64);
@@ -150,6 +153,8 @@ pub struct Api {
     options_set_bool: FnOptBool,
     options_set_double: FnOptDouble,
     options_set_double_vec: FnOptVec,
+    options_set_string: FnOptStr,
+    options_reset: FnOptReset,
     engine_get_readers_info: FnReaders,
     engine_free_readers_info: FnFreePtr,
     engine_get_lib_info: unsafe extern "C" fn() -> *mut LibInfo,
@@ -204,6 +209,8 @@ impl Api {
             options_set_bool: unsafe { std::mem::transmute(sym!("f3d_options_set_as_bool")) },
             options_set_double: unsafe { std::mem::transmute(sym!("f3d_options_set_as_double")) },
             options_set_double_vec: unsafe { std::mem::transmute(sym!("f3d_options_set_as_double_vector")) },
+            options_set_string: unsafe { std::mem::transmute(sym!("f3d_options_set_as_string")) },
+            options_reset: unsafe { std::mem::transmute(sym!("f3d_options_reset")) },
             engine_get_readers_info: unsafe { std::mem::transmute(sym!("f3d_engine_get_readers_info")) },
             engine_free_readers_info: unsafe { std::mem::transmute(sym!("f3d_engine_free_readers_info")) },
             engine_get_lib_info: unsafe { std::mem::transmute(sym!("f3d_engine_get_lib_info")) },
@@ -220,6 +227,7 @@ pub struct Engine {
     scene: *mut c_void,
     options: *mut c_void,
     camera: *mut c_void,
+    appearance: Cell<Option<Appearance>>,
     orthographic: Cell<bool>,
     height: Cell<i32>,
 }
@@ -256,6 +264,7 @@ impl Engine {
                 scene,
                 options,
                 camera,
+                appearance: Cell::new(None),
                 orthographic: Cell::new(false),
                 height: Cell::new(2),
             })
@@ -313,6 +322,62 @@ impl Engine {
         unsafe { (self.api.options_set_double)(self.options, c"render.light.intensity".as_ptr(), v) };
     }
 
+    /// Пустые пути снимают текстуры, а одноцветная шкала перекрывает цвета
+    /// вершин. Одного RGB недостаточно: он только тонирует исходный материал.
+    fn set_clay(&self, enabled: bool) {
+        let textures =
+            [c"model.color.texture", c"model.emissive.texture", c"model.normal.texture", c"model.material.texture"];
+        unsafe {
+            if enabled {
+                let gray = [0.7; 3];
+                let map = [0.0, 0.7, 0.7, 0.7, 1.0, 0.7, 0.7, 0.7];
+                for name in textures {
+                    (self.api.options_set_string)(self.options, name.as_ptr(), c"".as_ptr());
+                }
+                for (name, values) in [
+                    (c"model.color.rgb", gray.as_slice()),
+                    (c"model.emissive.factor", &[0.0; 3]),
+                    (c"model.scivis.colormap", &map),
+                ] {
+                    (self.api.options_set_double_vec)(self.options, name.as_ptr(), values.as_ptr(), values.len());
+                }
+                (self.api.options_set_bool)(self.options, c"model.scivis.enable".as_ptr(), 1);
+                (self.api.options_set_bool)(self.options, c"model.unlit".as_ptr(), 0);
+                (self.api.options_set_double)(self.options, c"model.material.metallic".as_ptr(), 0.0);
+                (self.api.options_set_double)(self.options, c"model.material.roughness".as_ptr(), 0.9);
+            } else {
+                for name in textures.into_iter().chain([
+                    c"model.color.rgb",
+                    c"model.emissive.factor",
+                    c"model.scivis.colormap",
+                    c"model.scivis.enable",
+                    c"model.unlit",
+                    c"model.material.metallic",
+                    c"model.material.roughness",
+                ]) {
+                    (self.api.options_reset)(self.options, name.as_ptr());
+                }
+            }
+        }
+    }
+
+    /// При перетаскивании ползунка не трогаем материалы и текстуры.
+    pub fn apply_appearance(&self, next: Appearance) {
+        let previous = self.appearance.replace(Some(next));
+        if previous.is_none_or(|old| old.clay != next.clay) {
+            self.set_clay(next.clay);
+        }
+        if previous.is_none_or(|old| old.edges != next.edges) {
+            unsafe { (self.api.options_set_bool)(self.options, c"render.show_edges".as_ptr(), next.edges as c_int) };
+        }
+        if previous.is_none_or(|old| old.grid != next.grid) {
+            unsafe { (self.api.options_set_bool)(self.options, c"render.grid.enable".as_ptr(), next.grid as c_int) };
+        }
+        if previous.is_none_or(|old| old.light != next.light) {
+            self.set_light_intensity(next.light);
+        }
+    }
+
     fn set_orthographic(&self, on: bool) {
         if self.orthographic.get() != on {
             unsafe { (self.api.options_set_bool)(self.options, c"scene.camera.orthographic".as_ptr(), on as c_int) };
@@ -342,6 +407,14 @@ impl Engine {
 
     pub fn clear_scene(&self) {
         unsafe { (self.api.scene_clear)(self.scene) };
+    }
+
+    /// Опции материала должны быть установлены до создания объектов новой сцены.
+    pub fn load_model(&self, path: &Path, appearance: Appearance) -> bool {
+        self.clear_scene();
+        self.appearance.set(None);
+        self.apply_appearance(appearance);
+        self.add_file(path)
     }
 
     /// Начальный вид всегда строится с одного направления и для фактических размеров окна.
@@ -407,6 +480,25 @@ impl Engine {
     /// значение — та же нормированная глубина, что принимает
     /// `window_get_world_from_display`. Фон (255) — промах.
     pub fn pick_surface(&self, x: i32, y_bottom: i32) -> Option<[f64; 3]> {
+        // Одноцветная шкала глины окрашивает и карту глубины. Сетка меняет
+        // плоскости отсечения и снижает точность 8-битной глубины. Снимаем
+        // обе опции до обратной проекции точки, затем возвращаем для кадра.
+        let appearance = self.appearance.get().unwrap_or_default();
+        let overlays = |show: bool| unsafe {
+            if appearance.clay {
+                (self.api.options_set_bool)(self.options, c"model.scivis.enable".as_ptr(), show as c_int);
+            }
+            if appearance.grid {
+                (self.api.options_set_bool)(self.options, c"render.grid.enable".as_ptr(), show as c_int);
+            }
+        };
+        overlays(false);
+        let point = self.pick_depth(x, y_bottom);
+        overlays(true);
+        point
+    }
+
+    fn pick_depth(&self, x: i32, y_bottom: i32) -> Option<[f64; 3]> {
         let name = c"render.effect.display_depth";
         unsafe { (self.api.options_set_bool)(self.options, name.as_ptr(), 1) };
         let img = unsafe { (self.api.window_render_to_image)(self.window, 0) };
@@ -484,5 +576,215 @@ impl Drop for Engine {
             unsafe { (self.api.engine_delete)(self.engine) };
             self.engine = ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wgl::GlWindow;
+
+    const PNG: [u8; 77] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4, 8, 2, 0, 0, 0, 38, 147,
+        9, 41, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 192, 240, 159, 1, 66, 50, 16, 199, 1, 0, 166,
+        155, 15, 241, 34, 234, 43, 158, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    /// Текстурированный GLB: куб с нормалями и красной/зелёной PNG-текстурой 4×4.
+    fn textured_glb() -> Vec<u8> {
+        type Face = ([[f32; 3]; 4], [f32; 3]);
+        let faces: [Face; 6] = [
+            ([[0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]], [0., 0., 1.]),
+            ([[1., 0., 0.], [0., 0., 0.], [0., 1., 0.], [1., 1., 0.]], [0., 0., -1.]),
+            ([[0., 0., 0.], [0., 0., 1.], [0., 1., 1.], [0., 1., 0.]], [-1., 0., 0.]),
+            ([[1., 0., 1.], [1., 0., 0.], [1., 1., 0.], [1., 1., 1.]], [1., 0., 0.]),
+            ([[0., 1., 0.], [0., 1., 1.], [1., 1., 1.], [1., 1., 0.]], [0., 1., 0.]),
+            ([[0., 0., 1.], [0., 0., 0.], [1., 0., 0.], [1., 0., 1.]], [0., -1., 0.]),
+        ];
+        let uvs = [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        // Буфер по группам атрибутов: позиции, нормали, UV, индексы, PNG.
+        let mut bin = Vec::new();
+        for (quad, _) in faces {
+            bin.extend(quad.into_iter().flatten().flat_map(f32::to_le_bytes));
+        }
+        for (_, normal) in faces {
+            bin.extend([normal; 4].into_iter().flatten().flat_map(f32::to_le_bytes));
+        }
+        for _ in faces {
+            bin.extend(uvs.into_iter().flatten().flat_map(f32::to_le_bytes));
+        }
+        for face in 0..6u16 {
+            let start = face * 4;
+            for i in [start, start + 1, start + 2, start, start + 2, start + 3] {
+                bin.extend(i.to_le_bytes());
+            }
+        }
+        let png_offset = bin.len();
+        bin.extend(PNG);
+        let json = format!(
+            concat!(
+                r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"#,
+                r#""meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}],"#,
+                r#""materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}},"doubleSided":true,"#,
+                r#""emissiveFactor":[0.35,0.35,0],"emissiveTexture":{{"index":0}}}}],"#,
+                r#""textures":[{{"source":0}}],"images":[{{"bufferView":4,"mimeType":"image/png"}}],"#,
+                r#""accessors":[{{"bufferView":0,"componentType":5126,"count":24,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}},"#,
+                r#"{{"bufferView":1,"componentType":5126,"count":24,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":24,"type":"VEC2"}},"#,
+                r#"{{"bufferView":3,"componentType":5123,"count":36,"type":"SCALAR"}}],"#,
+                r#""bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":288}},{{"buffer":0,"byteOffset":288,"byteLength":288}},"#,
+                r#"{{"buffer":0,"byteOffset":576,"byteLength":192}},{{"buffer":0,"byteOffset":768,"byteLength":72}},"#,
+                r#"{{"buffer":0,"byteOffset":{},"byteLength":77}}],"#,
+                r#""buffers":[{{"byteLength":{}}}]}}"#,
+            ),
+            png_offset,
+            bin.len()
+        );
+        let mut json = json.into_bytes();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend(b"glTF");
+        out.extend(2u32.to_le_bytes());
+        out.extend((total as u32).to_le_bytes());
+        out.extend((json.len() as u32).to_le_bytes());
+        out.extend(b"JSON");
+        out.extend(json);
+        out.extend((bin.len() as u32).to_le_bytes());
+        out.extend(b"BIN\x00");
+        out.extend(bin);
+        out
+    }
+
+    #[test]
+    #[ignore = "Requires a Windows desktop with WGL and F3D 3.5"]
+    fn clay_hides_texture_and_reload_restores() {
+        let _guard = f3d_lock();
+        let dir = std::env::temp_dir().join(format!("f3d-ui-inspect-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let fixture = dir.join("текстура.glb");
+        let data = textured_glb();
+        std::fs::write(&fixture, &data).unwrap();
+        let window = GlWindow::new(0, 320, 180, None).unwrap();
+        let engine = Engine::create_external_wgl(Api::load().unwrap()).unwrap();
+        engine.set_background([0.2, 0.2, 0.2]);
+        engine.set_size(320, 180);
+        let defaults = Appearance::default();
+        assert!(engine.load_model(&fixture, defaults));
+        let home = engine.home(false);
+        engine.apply_state(&home);
+        let (_, _, original) = engine.render_rgba(320, 180).expect("original frame");
+        let camera = engine.get_state();
+        let px = |rgba: &[u8], x: usize, y_top: usize| -> [u8; 3] {
+            let i = (y_top * 320 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+        let bg = px(&original, 0, 0);
+        let row: Vec<usize> = (0..320).filter(|&x| px(&original, x, 90) != bg).collect();
+        assert!(!row.is_empty(), "The model is missing from the centre row");
+        let (lo, hi) = (*row.first().unwrap(), *row.last().unwrap());
+        let (left_x, right_x) = (lo + (hi - lo) / 8, lo + 7 * (hi - lo) / 8);
+        let left = px(&original, left_x, 90);
+        let right = px(&original, right_x, 90);
+        assert!(
+            left[0].abs_diff(right[0]) > 20 && left[1].abs_diff(right[1]) > 20,
+            "Missing texture: {left:?}, {right:?}"
+        );
+        let center = lo.midpoint(hi) as i32;
+        let pick = engine.pick_surface(center, 90).expect("cube face");
+        let matte = Appearance { clay: true, ..defaults };
+        engine.apply_appearance(matte);
+        let (_, _, clay) = engine.render_rgba(320, 180).expect("clay frame");
+        for (x, sample) in [(left_x, px(&clay, left_x, 90)), (right_x, px(&clay, right_x, 90))] {
+            assert_ne!(sample, bg);
+            let spread = sample.iter().max().unwrap() - sample.iter().min().unwrap();
+            assert!(spread <= 3, "Clay is not grey at x={x}: {sample:?}");
+        }
+        assert_eq!(engine.get_state(), camera);
+        let dark = Appearance { light: 0.5, ..matte };
+        engine.apply_appearance(dark);
+        let (_, _, dimmed) = engine.render_rgba(320, 180).expect("dimmed frame");
+        assert!(px(&dimmed, left_x, 90)[0] < px(&clay, left_x, 90)[0]);
+        let edges = Appearance { edges: true, ..dark };
+        engine.apply_appearance(edges);
+        let (_, _, outlined) = engine.render_rgba(320, 180).expect("edges");
+        assert!(outlined != dimmed, "Edges must affect the image");
+        engine.apply_appearance(Appearance { grid: true, ..edges });
+        let (_, _, grid) = engine.render_rgba(320, 180).expect("grid");
+        assert!(grid != outlined, "The floor grid must affect the image");
+        assert_eq!(engine.get_state(), camera);
+        assert_eq!(engine.pick_surface(center, 90), Some(pick));
+        // Проверяем пиксель видимой сетки за границей модели.
+        let floor = (0..180)
+            .find_map(|y| (0..lo.saturating_sub(2)).find(|&x| px(&grid, x, y) != px(&outlined, x, y)).map(|x| (x, y)))
+            .expect("visible floor outside the cube");
+        assert_eq!(engine.pick_surface(floor.0 as i32, 179 - floor.1 as i32), None);
+        assert!(engine.render_rgba(320, 180).unwrap().2 == grid, "Picking must restore the grid and shading");
+        assert!(engine.load_model(&fixture, defaults));
+        engine.apply_state(&camera);
+        let (_, _, restored) = engine.render_rgba(320, 180).expect("restored frame");
+        assert!(restored == original, "Original pixels changed after leaving Clay");
+        assert_eq!(engine.get_state(), camera);
+        drop(engine);
+        drop(window);
+        assert!(std::fs::read(&fixture).unwrap() == data);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Requires a Windows desktop with WGL and F3D 3.5"]
+    fn clay_on_load_keeps_external_obj_texture_and_ortho_scale() {
+        let _guard = f3d_lock();
+        let dir = std::env::temp_dir().join(format!("f3d-ui-external-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let fixture = dir.join("пластина.obj");
+        let model = "mtllib plate.mtl\nv -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+                     vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\nusemtl checker\n\
+                     f 1/1/1 2/2/1 3/3/1\nf 1/1/1 3/3/1 4/4/1\n";
+        let material = "newmtl checker\nKd 1 1 1\nmap_Kd check.png\n";
+        let files = [
+            (fixture.clone(), model.as_bytes()),
+            (dir.join("plate.mtl"), material.as_bytes()),
+            (dir.join("check.png"), PNG.as_slice()),
+        ];
+        for (path, bytes) in &files {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let window = GlWindow::new(0, 320, 180, None).unwrap();
+        let engine = Engine::create_external_wgl(Api::load().unwrap()).unwrap();
+        engine.set_size(320, 180);
+        let defaults = Appearance::default();
+        assert!(engine.load_model(&fixture, defaults));
+        let mut camera = engine.home(true);
+        camera.orbit(12.0, -6.0);
+        camera.zoom_at_point([0.2, 0.2, 0.0], 1.1);
+        engine.apply_state(&camera);
+        let frame = || engine.render_rgba(320, 180).unwrap().2;
+        let original = frame();
+        let projected = engine.display_from_world([0.5, -0.5, 0.0]);
+        let coloured = |rgba: &[u8]| {
+            let (pixels, rest) = rgba.as_chunks::<4>();
+            assert!(rest.is_empty());
+            pixels.iter().filter(|px| px[0].abs_diff(px[1]) > 20).count()
+        };
+        assert!(coloured(&original) > 1000, "External texture not visible");
+        let clay = Appearance { clay: true, ..defaults };
+        assert!(engine.load_model(&fixture, clay));
+        engine.apply_state(&camera);
+        let grey = frame();
+        assert_eq!(coloured(&grey), 0);
+        assert!(engine.pick_surface(160, 90).is_some());
+        assert!(frame() == grey, "Picking must not change Clay");
+        assert!(engine.load_model(&fixture, defaults));
+        engine.apply_state(&camera);
+        assert!(frame() == original, "External texture or projection changed after leaving Clay");
+        let restored = engine.display_from_world([0.5, -0.5, 0.0]);
+        assert!(restored.into_iter().zip(projected).all(|(a, b)| (a - b).abs() < 1e-9));
+        drop(engine);
+        drop(window);
+        for (path, bytes) in files {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

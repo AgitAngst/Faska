@@ -106,6 +106,7 @@ mod tests {
     #[test]
     #[ignore = "Requires a Windows desktop with WGL and F3D 3.5"]
     fn wgl_surface_zoom_and_history() {
+        let _guard = crate::f3d::f3d_lock();
         let dir = std::env::temp_dir().join(format!("f3d-ui-depth-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fixture = dir.join("перекрытие.obj");

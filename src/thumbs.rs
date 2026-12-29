@@ -96,7 +96,7 @@ fn thread_main(rx: Receiver<ThumbJob>, events: Sender<Evt>, latest: Arc<AtomicU6
     };
     let engine = {
         let _guard = crate::f3d::f3d_lock();
-        Engine::create_external_wgl(api)
+        Engine::create_external_wgl(api).inspect(|engine| engine.set_light_intensity(1.25))
     };
     let Some(engine) = engine else {
         return;
@@ -114,7 +114,6 @@ fn run(
     window: &GlWindow,
     engine: &Engine,
 ) {
-    engine.set_light_intensity(1.25);
     let mut job = loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -179,6 +178,7 @@ mod tests {
     #[test]
     #[ignore = "Requires a Windows desktop with WGL and F3D 3.5"]
     fn thumbnail_orientation_and_alpha() {
+        let _guard = crate::f3d::f3d_lock();
         // «Буква Г»: нижняя перекладина во всю ширину и левый столбец вверх.
         // Камера «спереди» смотрит вдоль +Z, вверх — +Y: в миниатюре правый
         // нижний угол светлый (перекладина), правый верхний — фон.
@@ -196,6 +196,7 @@ mod tests {
         let engine = Engine::create_external_wgl(Api::load().unwrap()).unwrap();
         engine.set_light_intensity(1.25);
         let raw = render_one(&engine, [0.0, 0.0, 0.0], &fixture).expect("thumbnail pixels");
+        drop(engine);
         drop(window);
         let (w, h, rgba) = raw;
         assert_eq!((w, h), (THUMB_W as u32, THUMB_H as u32));
