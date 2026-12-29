@@ -9,10 +9,13 @@ title: Faska — план разработки
 Главный сценарий: открыть модель, рассмотреть деталь, закрепить ракурс и перейти
 к соседней версии файла. Исходные файлы остаются без изменений.
 
+Все пять этапов и переименование в Faska завершены. Действующие требования собраны
+в [основных спецификациях](openspec/specs/), исходные решения и задачи — в [архиве OpenSpec](openspec/changes/archive/).
+
 ## Первый этап — «Просмотр», целевая версия 0.1.0
 
-Изменение OpenSpec: [`add-model-viewer`](openspec/changes/archive/2026-12-29-add-model-viewer/proposal.md),
-архивировано, требования перенесены в [`openspec/specs/`](openspec/specs/model-viewing/spec.md).
+Изменение OpenSpec: [`add-model-viewer`](openspec/changes/archive/2026-12-29-add-model-viewer/proposal.md).
+Требования: [просмотр](openspec/specs/model-viewing/spec.md) и [камера](openspec/specs/camera-navigation/spec.md).
 Статус: реализовано и проверено на рабочем окне, замеры выполнены.
 Непроверенные случаи перечислены в [HANDOFF.md](HANDOFF.md).
 
@@ -43,10 +46,9 @@ title: Faska — план разработки
 
 ## Третий этап — «Осмотр», целевая версия 0.3.0
 
-Изменение OpenSpec: [`add-inspect-mode`](openspec/changes/add-inspect-mode/proposal.md).
-Требования: [осмотр](openspec/changes/add-inspect-mode/specs/model-inspection/spec.md),
-[камера](openspec/changes/add-inspect-mode/specs/camera-navigation/spec.md),
-[окно](openspec/changes/add-inspect-mode/specs/model-viewing/spec.md).
+Изменение OpenSpec: [`add-inspect-mode`](openspec/changes/archive/2026-12-29-add-inspect-mode/proposal.md).
+Требования: [осмотр](openspec/specs/model-inspection/spec.md),
+[камера](openspec/specs/camera-navigation/spec.md), [окно](openspec/specs/model-viewing/spec.md).
 Статус: реализовано и проверено на рабочем окне. Ограничения — в [HANDOFF.md](HANDOFF.md).
 
 1. Вкладка «Осмотр» с управляемой сценой и панелью справа на месте куба.
@@ -56,32 +58,43 @@ title: Faska — план разработки
 
 ### Публичная версия 0.3.1 — Faska
 
-Изменение OpenSpec: [`rename-to-faska`](openspec/changes/rename-to-faska/proposal.md).
-Пакет `faska`, приложение `faska.exe`, название Faska в шапке и заголовке на обоих языках.
+Изменение OpenSpec: [`rename-to-faska`](openspec/changes/archive/2026-12-29-rename-to-faska/proposal.md).
+Пакет `faska`, приложение `faska.exe`, [название Faska](openspec/specs/model-viewing/spec.md#requirement-название-и-запуск-просмотрщика)
+в шапке и заголовке на обоих языках. С версии 0.3.2 лицензия MIT входит
+в [исходники и архив Windows](openspec/specs/distribution/spec.md).
 Публичное описание, [README](README.md) и [история версий](CHANGELOG.md) — на английском.
 
 ## Четвёртый этап — «Сравнить» и инструменты, версия 0.4.0
 
-Изменение OpenSpec: [`add-comparison-tools`](openspec/changes/add-comparison-tools/proposal.md).
-Проверки — [задачи этапа](openspec/changes/add-comparison-tools/tasks.md) и [HANDOFF.md](HANDOFF.md).
+Изменение OpenSpec: [`add-comparison-tools`](openspec/changes/archive/2026-12-29-add-comparison-tools/proposal.md).
+Проверки — [задачи этапа](openspec/changes/archive/2026-12-29-add-comparison-tools/tasks.md) и [HANDOFF.md](HANDOFF.md).
 
-1. Пара A/B в одном окне, общая камера и история, рядом, шторка и переключение целиком.
-2. Обновление после экспорта и по `F5`. При ошибке остаётся последняя показанная версия.
-3. Именованные закладки файла и ракурса, поиск и восстановление после перезапуска.
-4. Снимок сцены или сравнения в PNG и буфер Windows, включая прозрачный фон.
-5. Габариты геометрии и приблизительное расстояние между точками видимой поверхности.
+1. [Пара A/B](openspec/specs/model-comparison/spec.md) в одном окне с общей камерой и историей.
+   Версии можно поставить рядом, сравнить шторкой или показывать по очереди.
+2. [Обновление после экспорта](openspec/specs/model-viewing/spec.md#requirement-повторное-чтение-после-экспорта)
+   и по `F5`. При ошибке остаётся последняя показанная версия.
+3. [Именованные закладки](openspec/specs/view-bookmarks/spec.md) файла и ракурса,
+   поиск и восстановление после перезапуска.
+4. [Снимок сцены или сравнения](openspec/specs/scene-capture/spec.md) в PNG
+   и буфер Windows, включая прозрачный фон.
+5. [Измерения](openspec/specs/model-measurement/spec.md): габариты геометрии
+   и приблизительное расстояние между точками видимой поверхности.
 
 ## Пятый этап — игровые ресурсы, версия 0.5.0
 
-Изменение OpenSpec: [`add-game-asset-review`](openspec/changes/add-game-asset-review/proposal.md).
-Локальная приёмка пройдена, включая переход с 0.4.0.14 и открытие новых закладок
-в прежней версии. Проверки — [задачи этапа](openspec/changes/add-game-asset-review/tasks.md)
+Изменение OpenSpec: [`add-game-asset-review`](openspec/changes/archive/2026-12-29-add-game-asset-review/proposal.md).
+Выпущена [Faska 0.5.0.22](https://github.com/AgitAngst/Faska/releases/tag/v0.5.0).
+Проверены переход с 0.4.0.14 и открытие новых закладок в прежней версии.
+Подробности — в [задачах этапа](openspec/changes/archive/2026-12-29-add-game-asset-review/tasks.md)
 и [HANDOFF.md](HANDOFF.md). Ограничения читателей — в [таблице форматов](docs/guide/audit.md#форматы).
 
-1. Воспроизведение клипов, шкала с ключами, шаг, направление и повтор. Синхронизация A/B по фазе.
-2. [Игровая проверка](docs/guide/audit.md) для GLB/glTF, OBJ/MTL, STL, PLY и FBX.
-   Сохраняемые лимиты, сравнение версий, неполные данные после ошибки и отчёт в JSON.
-3. «Осмотр» → «Поверхность»: нормали, сетка и развёртка UV, альфа-канал и непрозрачность.
-4. Миниатюры всей папки, дисковый кэш до 512 МиБ и избранное из разных каталогов.
-5. [Проводник Windows](docs/guide/usage.md#проводник-windows): выделение исходника и
-   дополнительная команда для одной модели, которую пользователь может включить и снять.
+1. [Воспроизведение клипов](openspec/specs/animation-playback/spec.md), шкала с ключами,
+   шаг, направление и повтор. Синхронизация A/B по фазе.
+2. [Игровая проверка](openspec/specs/game-asset-audit/spec.md) для GLB/glTF, OBJ/MTL, STL, PLY и FBX.
+   Сохраняемые лимиты, сравнение версий, неполные данные после ошибки и [отчёт в JSON](docs/guide/audit.md).
+3. «Осмотр» → [«Поверхность»](openspec/specs/surface-diagnostics/spec.md): нормали,
+   сетка и развёртка UV, альфа-канал и непрозрачность.
+4. [Миниатюры всей папки](openspec/specs/folder-browsing/spec.md), дисковый кэш до 512 МиБ
+   и избранное из разных каталогов.
+5. [Проводник Windows](openspec/specs/explorer-integration/spec.md): выделение исходника и
+   дополнительная команда для одной модели. [Как включить и снять команду](docs/guide/usage.md#проводник-windows).
