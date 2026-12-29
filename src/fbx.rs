@@ -702,6 +702,7 @@ impl<'a> Converter<'a> {
                 Group::Points => Mode::Points,
             };
             let mut corners: Vec<usize> = Vec::new();
+            let mut source_corners: Vec<usize> = Vec::new();
             let mut face_sizes: Vec<usize> = Vec::new();
             let mut face_materials: Vec<Option<usize>> = Vec::new();
             for &face_index in face_list {
@@ -711,6 +712,7 @@ impl<'a> Converter<'a> {
                 for offset in 0..count {
                     if let Some(&vertex) = mesh.vertex_indices.get(begin + offset) {
                         corners.push(vertex as usize);
+                        source_corners.push(begin + offset);
                     }
                 }
                 if *group == Group::Polygons {
@@ -727,6 +729,7 @@ impl<'a> Converter<'a> {
             let truncated = corners_total > keep_corners;
             if truncated {
                 corners.truncate(keep_corners);
+                source_corners.truncate(keep_corners);
             }
 
             // Атрибуты: либо по позициям, либо по углам (флаг per_corner).
@@ -735,7 +738,7 @@ impl<'a> Converter<'a> {
             if mesh.vertex_normal.exists {
                 normals.reserve(slots);
                 for slot in 0..slots {
-                    let (vertex, corner) = slot_ref(need_corner, slot, &corners);
+                    let (vertex, corner) = slot_ref(need_corner, slot, &corners, &source_corners);
                     let value = attrib_at(
                         mesh.vertex_normal.values.as_ref(),
                         mesh.vertex_normal.indices.as_ref(),
@@ -755,7 +758,7 @@ impl<'a> Converter<'a> {
                 check(cancelled)?;
                 let mut values: Vec<[f64; 2]> = Vec::with_capacity(slots);
                 for slot in 0..slots {
-                    let (vertex, corner) = slot_ref(need_corner, slot, &corners);
+                    let (vertex, corner) = slot_ref(need_corner, slot, &corners, &source_corners);
                     let value = attrib_at(
                         set.vertex_uv.values.as_ref(),
                         set.vertex_uv.indices.as_ref(),
@@ -771,7 +774,7 @@ impl<'a> Converter<'a> {
             if mesh.uv_sets.is_empty() && mesh.vertex_uv.exists {
                 let mut values: Vec<[f64; 2]> = Vec::with_capacity(slots);
                 for slot in 0..slots {
-                    let (vertex, corner) = slot_ref(need_corner, slot, &corners);
+                    let (vertex, corner) = slot_ref(need_corner, slot, &corners, &source_corners);
                     let value = attrib_at(
                         mesh.vertex_uv.values.as_ref(),
                         mesh.vertex_uv.indices.as_ref(),
@@ -788,7 +791,7 @@ impl<'a> Converter<'a> {
             if let Some(set) = tangent_set {
                 tangents.reserve(slots);
                 for slot in 0..slots {
-                    let (vertex, corner) = slot_ref(need_corner, slot, &corners);
+                    let (vertex, corner) = slot_ref(need_corner, slot, &corners, &source_corners);
                     let tangent = attrib_at(
                         set.vertex_tangent.values.as_ref(),
                         set.vertex_tangent.indices.as_ref(),
@@ -835,7 +838,7 @@ impl<'a> Converter<'a> {
             if mesh.vertex_color.exists {
                 colors.reserve(slots);
                 for slot in 0..slots {
-                    let (vertex, corner) = slot_ref(need_corner, slot, &corners);
+                    let (vertex, corner) = slot_ref(need_corner, slot, &corners, &source_corners);
                     let value = attrib_at(
                         mesh.vertex_color.values.as_ref(),
                         mesh.vertex_color.indices.as_ref(),
@@ -877,6 +880,7 @@ impl<'a> Converter<'a> {
                 morphs: morphs.clone(),
                 material: single_material,
                 face_materials: face_materials_field,
+                source_corners,
                 incomplete: positions_truncated || truncated || !mesh.vertex_position.exists,
             });
         }
@@ -1199,12 +1203,14 @@ impl<'a> Converter<'a> {
     }
 }
 
-/// Пара (вершина, угол) для слота атрибута.
-fn slot_ref(per_corner: bool, slot: usize, corners: &[usize]) -> (usize, usize) {
+/// Пара (вершина, исходный угол) для слота атрибута. При разбиении на
+/// примитивы по типу грани локальный номер угла не совпадает с исходным,
+/// поэтому по углу берётся `source_corners`.
+fn slot_ref(per_corner: bool, slot: usize, corners: &[usize], source_corners: &[usize]) -> (usize, usize) {
     if per_corner {
-        (corners.get(slot).copied().unwrap_or(0), slot)
+        (corners.get(slot).copied().unwrap_or(0), source_corners.get(slot).copied().unwrap_or(slot))
     } else {
-        (slot, corners.first().copied().unwrap_or(0))
+        (slot, source_corners.first().copied().unwrap_or(0))
     }
 }
 
@@ -1583,6 +1589,7 @@ Connections:  {
         assert_eq!(prim.positions.len(), 4);
         assert_eq!(prim.positions[1], [1.0, 0.0, 0.0]);
         assert_eq!(prim.indices.len(), 8);
+        assert_eq!(prim.source_corners, (0..8).collect::<Vec<_>>());
         assert_eq!(prim.mode, Mode::Polygons);
         assert_eq!(prim.face_sizes, vec![4, 4]);
         assert!(prim.per_corner, "normals/uv are per corner in the sample");
