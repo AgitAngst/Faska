@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.4.0
+
+Compare two exports from the same viewpoint, keep an eye on the next export
+and save the views you want to revisit. This release adds the fourth workspace
+tab, **Compare**, and a **Tools** panel that also works in View and Inspect.
+
+### Compare revisions
+
+- Choose models A and B independently, including files with the same name in
+  different folders. Use **Ctrl+Shift+O** to replace B or **X** to swap sides.
+  Cancelling a file dialog keeps the current pair.
+- Press **S** for side by side or **W** for a wipe. Drag the divider or use its
+  percentage slider. Switch to **A** or **B** for a full view, then return to
+  the previous wipe position. The divider reuses the two rendered images.
+- Orbit, pan, pick a surface and zoom under the pointer from either side. The
+  pair shares one camera, projection, undo history, lighting and material
+  settings. **Enter** fits A and **Home** restores A's initial camera. Faska
+  keeps the original coordinates and scale of both assets.
+
+### Reload after export
+
+- Press **F5** to reload the selected model or turn on **Auto-reload** for the
+  session. Faska watches both open files and known local dependencies, waits for
+  writes to settle and retries an incomplete export up to three times.
+- Keep the displayed scene while a replacement loads. A successful frame
+  updates the file details, home view, thumbnail and dimensions. Failed or
+  superseded requests leave the last working view available.
+- Open GLB, glTF, OBJ, STL and PLY from temporary copies so the exporter can
+  replace the originals. Copies include glTF buffers and images, OBJ material
+  libraries and their texture maps. Thumbnail readers also use copies of
+  standalone texture images. Keep these resources under the model's
+  folder. The limits are 512 MiB per file, 1 GiB and 257 files per set, and
+  64 MiB for JSON. Other readers still open the source file directly.
+- Check the TerraScan signature before treating a `.bin` as a point cloud.
+  This prevents F3D from trying to render a glTF buffer as a folder thumbnail.
+- Recheck each opened file against the model directory before copying or
+  fingerprinting its contents. An export that redirects a dependency outside
+  the model directory is rejected.
+
+### Bookmarks, measurements and snapshots
+
+- **Ctrl+B** opens named bookmarks, including before a model is loaded. Save
+  several views of one asset, search by name or path, rename entries and
+  confirm removal. Each entry stores the full path, camera and projection in
+  `%LOCALAPPDATA%\Faska\bookmarks.json`. A missing file keeps its bookmark.
+- **Ctrl+M** shows the selected model's X, Y and Z extents in its original pose.
+  The geometry readers cover GLB/glTF 2, OBJ, STL and PLY. Incomplete geometry
+  is reported explicitly. The limits for OBJ, STL and PLY are 256 MiB each.
+- Pick two points on the same surface model with the mouse or keyboard. The
+  segment follows the model as you move the camera or swap sides. Replacing
+  that version clears the measurement. Distances use an 8-bit depth image and
+  are approximate, in model units.
+- Save a new PNG with **Ctrl+S** or copy the image with **Ctrl+Shift+C**.
+  Capture the viewport at its current pixel size, including the visible A/B
+  layout, with the current or a transparent background. Controls, divider
+  lines and measurement markers are excluded. Existing files are never replaced.
+  Windows clipboard formats are PNG and DIBV5; alpha support depends on the
+  receiving application.
+
+### Verification
+
+- Exercised a re-export, comparison, bookmark, two-point measurement, snapshot
+  and restart in one Windows session. Verified the original files afterwards.
+  Replacing then restoring an OBJ texture or glTF buffer reproduced the
+  original PNG byte for byte. Closing during a 128 MiB read left no copies.
+- Checked the two interface languages in both themes at 1040 × 640 and
+  1440 × 900 on a 125% display, plus system theme startup and accessible
+  control names. On a five-unit test segment spanning 630 pixels the measured
+  error stayed below 0.002 units in both projections.
+
+### Install or upgrade
+
+Verify `faska-0.4.0-windows-x64.zip` against `SHA256SUMS` and extract the full
+archive. Keep your existing [F3D 3.5.0 installation](https://github.com/f3d-app/f3d/releases/tag/v3.5.0).
+Open **Tools** with **Ctrl+T** and press **F1** for the updated keyboard reference.
+
 ## 0.3.2
 
 Faska is now available under the [MIT License](https://github.com/AgitAngst/Faska/blob/v0.3.2/LICENSE).

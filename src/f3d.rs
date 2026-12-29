@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Mutex, MutexGuard};
 
-/// Два движка F3D в одном процессе (основной и миниатюр) нельзя вызывать
+/// Движки F3D в одном процессе (A, B и миниатюры) нельзя вызывать
 /// одновременно: внутри VTK есть общие глобальные состояния, параллельные
 /// вызовы падали в `f3d.dll`. Все последовательности вызовов движка в обоих
 /// потоках сериализуем этим замком. Внутри `Engine` замка нет — чтобы
@@ -83,6 +83,8 @@ type FnWorld = unsafe extern "C" fn(*mut c_void, *const f64, *mut f64);
 type FnToImage = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
 type FnImgInt = unsafe extern "C" fn(*mut c_void) -> u32;
 type FnImgContent = unsafe extern "C" fn(*mut c_void) -> *const u8;
+type FnImgCreate = unsafe extern "C" fn(u32, u32, u32, c_int) -> *mut c_void;
+type FnImgEncode = unsafe extern "C" fn(*mut c_void, c_int, *mut u32) -> *mut u8;
 type FnOptBool = unsafe extern "C" fn(*mut c_void, *const c_char, c_int);
 type FnOptDouble = unsafe extern "C" fn(*mut c_void, *const c_char, f64);
 type FnOptVec = unsafe extern "C" fn(*mut c_void, *const c_char, *const f64, usize);
@@ -150,6 +152,13 @@ pub struct Api {
     image_get_channel_count: FnImgInt,
     image_get_content: FnImgContent,
     image_delete: FnEngineDel,
+    image_type_size: FnImgInt,
+    image_new: FnImgCreate,
+    image_set_content: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    image_encode: FnImgEncode,
+    image_free_buffer: FnFreePtr,
+    #[cfg(test)]
+    image_open: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     options_set_bool: FnOptBool,
     options_set_double: FnOptDouble,
     options_set_double_vec: FnOptVec,
@@ -206,6 +215,13 @@ impl Api {
             image_get_channel_count: unsafe { std::mem::transmute(sym!("f3d_image_get_channel_count")) },
             image_get_content: unsafe { std::mem::transmute(sym!("f3d_image_get_content")) },
             image_delete: unsafe { std::mem::transmute(sym!("f3d_image_delete")) },
+            image_type_size: unsafe { std::mem::transmute(sym!("f3d_image_get_channel_type_size")) },
+            image_new: unsafe { std::mem::transmute(sym!("f3d_image_new_params")) },
+            image_set_content: unsafe { std::mem::transmute(sym!("f3d_image_set_content")) },
+            image_encode: unsafe { std::mem::transmute(sym!("f3d_image_save_buffer")) },
+            image_free_buffer: unsafe { std::mem::transmute(sym!("f3d_image_free_buffer")) },
+            #[cfg(test)]
+            image_open: unsafe { std::mem::transmute(sym!("f3d_image_new_path")) },
             options_set_bool: unsafe { std::mem::transmute(sym!("f3d_options_set_as_bool")) },
             options_set_double: unsafe { std::mem::transmute(sym!("f3d_options_set_as_double")) },
             options_set_double_vec: unsafe { std::mem::transmute(sym!("f3d_options_set_as_double_vector")) },
@@ -400,6 +416,9 @@ impl Engine {
 
     /// Загружает файл в сцену (предварительно очищенную вызывающим).
     pub fn add_file(&self, path: &Path) -> bool {
+        if !crate::files::standalone(path) {
+            return false;
+        }
         let text = path.to_string_lossy().into_owned();
         let Ok(cpath) = CString::new(text) else { return false };
         unsafe { (self.api.scene_add)(self.scene, cpath.as_ptr()) == 1 }
@@ -527,15 +546,16 @@ impl Engine {
         result.filter(|p| p.iter().all(|v| v.is_finite()))
     }
 
-    /// Текущая сцена кадром в RGBA для миниатюры: рендер в изображение и копия
-    /// пикселей. Строки источника идут снизу вверх — переворачиваем под
-    /// порядок GPUI (сверху вниз); ориентация проверена тестом миниатюр.
-    pub fn render_rgba(&self, width: i32, height: i32) -> Option<(u32, u32, Vec<u8>)> {
-        self.set_size(width, height);
-        if !self.render() {
-            return None;
-        }
-        let img = unsafe { (self.api.window_render_to_image)(self.window, 0) };
+    /// У F3D, OpenGL, положительного DIB и кодировщика PNG начало снизу.
+    /// До передачи миниатюры в GPUI строки не переворачиваем.
+    pub fn capture(&self, size: (i32, i32), alpha: bool) -> Option<Frame> {
+        Frame::len(size, 4)?;
+        let img = unsafe { (self.api.window_render_to_image)(self.window, alpha as c_int) };
+        let frame = self.read_image(img, size)?;
+        (!alpha || frame.channels == 4).then_some(frame)
+    }
+
+    fn read_image(&self, img: *mut c_void, size: (i32, i32)) -> Option<Frame> {
         if img.is_null() {
             return None;
         }
@@ -543,30 +563,104 @@ impl Engine {
             ((self.api.image_get_width)(img), (self.api.image_get_height)(img), (self.api.image_get_channel_count)(img))
         };
         let result = (|| {
-            if w == 0 || h == 0 || !matches!(ch, 3 | 4) {
+            if (w as i32, h as i32) != size || unsafe { (self.api.image_type_size)(img) } != 1 {
                 return None;
             }
+            let len = Frame::len(size, ch as usize)?;
             let content = unsafe { (self.api.image_get_content)(img) };
             if content.is_null() {
                 return None;
             }
-            let (w, h, ch) = (w as usize, h as usize, ch as usize);
-            let total = w.checked_mul(h)?.checked_mul(ch)?;
-            let src = unsafe { std::slice::from_raw_parts(content, total) };
-            let mut rgba = vec![255u8; w.checked_mul(h)?.checked_mul(4)?];
-            for row in 0..h {
-                let src_row = (h - 1 - row) * w * ch;
-                let dst_row = row * w * 4;
-                for x in 0..w {
-                    let s = src_row + x * ch;
-                    let d = dst_row + x * 4;
-                    rgba[d..d + 3].copy_from_slice(&src[s..s + 3]);
-                }
-            }
-            Some((w as u32, h as u32, rgba))
+            let mut data = Vec::new();
+            data.try_reserve_exact(len).ok()?;
+            data.extend_from_slice(unsafe { std::slice::from_raw_parts(content, len) });
+            Some(Frame { size, channels: ch as usize, data })
         })();
         unsafe { (self.api.image_delete)(img) };
         result
+    }
+
+    pub fn encode_png(&self, frame: &Frame) -> Option<Vec<u8>> {
+        if !frame.valid() {
+            return None;
+        }
+        let (w, h) = frame.size;
+        unsafe {
+            let img = (self.api.image_new)(w as u32, h as u32, frame.channels as u32, 0);
+            if img.is_null() {
+                return None;
+            }
+            // f3d_image_set_content копирует байты в собственное хранилище.
+            (self.api.image_set_content)(img, frame.data.as_ptr().cast_mut().cast());
+            let mut len = 0;
+            let buffer = (self.api.image_encode)(img, 0, &mut len);
+            (self.api.image_delete)(img);
+            if buffer.is_null() {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            let ok = (8..=256 * 1024 * 1024).contains(&len) && bytes.try_reserve_exact(len as usize).is_ok();
+            if ok {
+                bytes.extend_from_slice(std::slice::from_raw_parts(buffer, len as usize));
+            }
+            (self.api.image_free_buffer)(buffer.cast());
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn decode_png(&self, path: &Path, size: (i32, i32)) -> Option<Frame> {
+        let name = CString::new(path.to_str()?).ok()?;
+        self.read_image(unsafe { (self.api.image_open)(name.as_ptr()) }, size)
+    }
+
+    pub fn render_rgba(&self, width: i32, height: i32) -> Option<(u32, u32, Vec<u8>)> {
+        self.set_size(width, height);
+        if !self.render() {
+            return None;
+        }
+        let frame = self.capture((width, height), false)?;
+        let mut rgba = Frame::rgba(frame.size)?;
+        for (source, dest) in frame
+            .data
+            .chunks_exact(width as usize * frame.channels)
+            .rev()
+            .zip(rgba.data.chunks_exact_mut(width as usize * 4))
+        {
+            for (p, pixel) in source.chunks_exact(frame.channels).zip(dest.as_chunks_mut::<4>().0) {
+                pixel[..3].copy_from_slice(&p[..3]);
+            }
+        }
+        Some((width as u32, height as u32, rgba.data))
+    }
+}
+
+#[derive(Debug)]
+pub struct Frame {
+    pub size: (i32, i32),
+    pub channels: usize,
+    pub data: Vec<u8>,
+}
+
+impl Frame {
+    pub fn len((w, h): (i32, i32), channels: usize) -> Option<usize> {
+        if !matches!(channels, 3 | 4) || !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+            return None;
+        }
+        let pixels = (w as usize).checked_mul(h as usize)?;
+        (pixels <= 33_554_432).then_some(pixels * channels)
+    }
+
+    pub fn valid(&self) -> bool {
+        Self::len(self.size, self.channels) == Some(self.data.len())
+    }
+
+    pub fn rgba(size: (i32, i32)) -> Option<Self> {
+        let len = Self::len(size, 4)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).ok()?;
+        data.resize(len, 255);
+        Some(Self { size, channels: 4, data })
     }
 }
 

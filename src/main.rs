@@ -5,7 +5,11 @@ mod app;
 #[cfg(windows)]
 mod bench;
 #[cfg(windows)]
+mod capture;
+#[cfg(windows)]
 mod f3d;
+#[cfg(windows)]
+mod render;
 #[cfg(windows)]
 mod thumbs;
 #[cfg(windows)]

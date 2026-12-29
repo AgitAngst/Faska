@@ -17,9 +17,9 @@ for the desktop interface. It leaves your models, textures and material files un
    `Get-FileHash .\faska-*-windows-x64.zip -Algorithm SHA256` with `SHA256SUMS`.
 3. Extract the ZIP, run `faska.exe` and press **Ctrl+O** to open a file.
 
-GLB, OBJ and STL have been tested. Other formats depend on the readers in your F3D
-installation. Keep any external textures and material files alongside the model in
-their original locations.
+Faska can open GLB, glTF, OBJ, STL and PLY. Other formats depend on the readers in
+your F3D installation. Keep external buffers, textures and material files under
+the model's directory, preserving their relative paths.
 
 If Windows reports that `VCRUNTIME140.dll` is missing, install the
 [Microsoft Visual C++ Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
@@ -40,12 +40,33 @@ $env:F3D_BIN_DIR = 'C:\Tools\F3D\bin'
   Faska generates previews for the first 256 supported files in a folder.
 - **Inspect** — switch between the original materials and matte grey clay, show
   mesh edges or the floor grid, and adjust the light. Returning to the original
-  materials reloads the file and keeps your camera position.
+  materials rebuilds the displayed scene and keeps your camera position.
+- **Compare** — open A, then press **Ctrl+Shift+O** to choose B from any folder.
+  Press **S** for side by side, **W** for a draggable wipe, **A** or **B** for
+  a full view of that side, and **X** to swap the files. Both sides share the
+  camera. **Home** and **Enter** use A as the reference.
 
 Press **Enter** in the viewport to fit the model, **Home** to restore the opening
 view, or **Backspace** to undo a camera move. **H** hides the panels, **Esc** brings
 them back and **F1** shows the controls. The interface supports English and Russian,
 with light, dark and system themes.
+
+## Work with revisions
+
+- Enable **Tools → Auto-reload** to see a new export. **F5** reloads the selected
+  side on demand. If an export is incomplete, you can keep inspecting the previous
+  version and retry. GLB, glTF, OBJ, STL and PLY use temporary copies (512 MiB per
+  file, 1 GiB and 257 files per set, 64 MiB of JSON). Other readers may hold the
+  source file open and only the main file is watched.
+- **Ctrl+B** opens bookmarks. Save several named camera positions per model,
+  search by name or path and restore a view after restarting. The list lives
+  in `%LOCALAPPDATA%\Faska\bookmarks.json`.
+- **Ctrl+M** shows dimensions and lets you measure between two surface points.
+  The distance is approximate and uses model units. Use the arrow keys to move
+  the crosshair and **Enter** to pick a point. **Esc** ends picking.
+- **Ctrl+S** saves the current viewport as a new PNG. **Ctrl+Shift+C** copies the
+  image to the Windows clipboard. For a transparent background, enable it in
+  **Tools → Snapshot**. Both commands exclude controls and measurement markers.
 
 ## Build from source
 

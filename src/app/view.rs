@@ -3,7 +3,10 @@
 use super::{
     InspectKind, LoadState, Mode, Viewer,
     text::{self, Text},
+    tools::{self, BookAction, Panel},
 };
+use faska::compare::{Display, Side};
+mod panels;
 use crate::camera::{self, CamState};
 use crate::cube::{CubeFace, hit_face, visible_faces};
 use crate::inspect::{Appearance, model_rows};
@@ -38,7 +41,7 @@ const INFO_LIGHT: usize = 39;
 const INSPECT_HOME: usize = 40;
 const INSPECT_RESET: usize = 41;
 const COPY_PATH: usize = 42;
-pub(super) const FOCUS_COUNT: usize = COPY_PATH + 1;
+pub(super) const FOCUS_COUNT: usize = tools::BOOK_FIRST + tools::PAGE;
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".", env!("FASKA_BUILD"));
 const CUBE_SIDE: f64 = 52.0;
 const CUBE_BOX: f32 = 96.0;
@@ -129,26 +132,44 @@ impl Viewer {
                     p,
                     "mode",
                     t.modes,
-                    vec![TabOption::new(t.view), TabOption::new(t.folder), TabOption::new(t.inspect)],
+                    vec![
+                        TabOption::new(t.view),
+                        TabOption::new(t.folder),
+                        TabOption::new(t.inspect),
+                        TabOption::new(t.compare),
+                    ],
                     match self.mode {
                         Mode::View => 0,
                         Mode::Folder => 1,
                         Mode::Inspect => 2,
+                        Mode::Compare => 3,
                     },
                 )
-                .focus_handles(vec![self.h(26), self.h(27), self.h(INSPECT_TAB)])
+                .focus_handles(vec![self.h(26), self.h(27), self.h(INSPECT_TAB), self.h(43)])
                 .on_select(cx, |this, idx, window, cx| {
                     this.set_mode(
                         match idx {
                             0 => Mode::View,
                             1 => Mode::Folder,
-                            _ => Mode::Inspect,
+                            2 => Mode::Inspect,
+                            _ => Mode::Compare,
                         },
                         window,
                         cx,
                     );
                 }),
             )
+            .when(self.mode != Mode::Folder, |header| {
+                header.child(separator(p)).child(
+                    Toggle::new(p, "tools", t.tools_hint, self.tools.panel.is_some())
+                        .label(t.tools)
+                        .focus(self.h(45))
+                        .disabled(self.tools.capturing)
+                        .on_click(cx, |this, w, cx| {
+                            this.set_panel(this.tools.panel.is_none().then_some(Panel::Tools), w, cx);
+                        }),
+                )
+            })
             .child(div().flex_1())
             .child(languages)
             .child(separator(p))
@@ -160,7 +181,7 @@ impl Viewer {
         let ready = self.can_navigate();
         let browsing = self.siblings.len() > 1 && self.fatal.is_none();
         let mut title = row().flex_1().min_w(px(0.0));
-        if let Some(scene) = &self.scene {
+        if let Some(scene) = self.selected_scene() {
             title = title.child(div().min_w(px(0.0)).overflow_hidden().child(
                 Title::sized_at(p, "model-name".into(), file_name(&scene.path), typography::BODY.size).truncate(true),
             ));
@@ -216,6 +237,12 @@ impl Viewer {
             )
             .child(title)
             .child(
+                IconButton::new(p, "reload", Icon::Refresh, t.reload_hint)
+                    .focus(self.h(44))
+                    .disabled(!ready)
+                    .on_click(cx, |this, _, cx| this.reload(this.selected_side(), false, cx)),
+            )
+            .child(
                 Toggle::new(p, "pin-view", t.pin_hint, self.pin)
                     .focus(self.h(9))
                     .label(t.pin)
@@ -270,7 +297,7 @@ impl Viewer {
 
     fn status(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> Div {
         let mut details = div().min_w(px(0.0)).flex_1().overflow_hidden();
-        if let Some(scene) = &self.scene {
+        if let Some(scene) = self.selected_scene() {
             let label = format!("{}  ·  {}", scene.path.display(), human_size(scene.bytes, lang == Lang::En));
             details = details.child(Mono::at(p, "file-details".into(), label).color(p.weak).truncate(true));
         } else {
@@ -287,6 +314,12 @@ impl Viewer {
             .child(details);
         if self.mode == Mode::Folder {
             bar = bar.child(Note::new(p, "folder-hints", t.folder_keys_hint));
+        } else if self.tools.panel != Some(Panel::Capture)
+            && let Some(tools::Message::Capture(result)) = self.tools.message
+        {
+            bar = bar.child(Note::new(p, "capture-status", panels::capture_message(t, result)));
+        } else if let Some(length) = self.tools.line.and_then(|line| line.length()) {
+            bar = bar.child(Mono::at(p, "distance-status".into(), panels::distance(t, length, lang)).color(p.text));
         } else if self.scene.is_some() {
             bar = bar.child(Note::new(p, "mouse-hints", t.mouse_hint));
         }
@@ -329,9 +362,11 @@ impl Viewer {
             let reason = if self.requested.is_some() { t.error(code) } else { t.dialog_error };
             let mut body = div().min_w(px(0.0)).flex_1().flex().flex_col();
             if let Some(path) = &self.requested {
-                body = body.child(
-                    Title::sized_at(p, "failed-name".into(), file_name(path), typography::BODY.size).truncate(true),
-                );
+                let name = match self.failure_side() {
+                    Some(side) if self.mode == Mode::Compare => format!("{}: {}", side.label(), path.display()),
+                    _ => path.display().to_string(),
+                };
+                body = body.child(Title::sized_at(p, "failed-name".into(), name, typography::BODY.size).truncate(true));
             }
             return Some(
                 base.child(Icon::Warning.element(px(18.0), p.danger))
@@ -346,19 +381,24 @@ impl Viewer {
                                 .child(reason),
                         ),
                     )
+                    .when(self.failure_side().is_some(), |bar| {
+                        bar.child(
+                            Button::secondary(p, "retry-load", t.retry)
+                                .focus(self.h(46))
+                                .on_click(cx, |v, _, cx| v.retry_load(cx)),
+                        )
+                    })
                     .child(
                         Button::secondary(p, "open-other", t.open_other)
                             .focus(self.h(15))
-                            .on_click(cx, |this, _, cx| this.open_dialog(cx)),
+                            .on_click(cx, |this, _, cx| {
+                                this.open_dialog_on(this.failure_side().unwrap_or(this.selected_side()), cx)
+                            }),
                     )
                     .child(IconButton::new(p, "dismiss", Icon::Close, t.dismiss).focus(self.h(16)).on_click(
                         cx,
                         |this, w, cx| {
-                            this.load = LoadState::Ready;
-                            this.requested = this.scene.as_ref().map(|scene| scene.path.clone());
-                            if let Some(path) = this.requested.clone() {
-                                this.index_folder(&path, cx);
-                            }
+                            this.dismiss_error(cx);
                             w.focus(&this.focus[VIEWPORT], cx);
                             cx.notify();
                         },
@@ -375,7 +415,7 @@ impl Viewer {
             (t.startup, format!("{}  {reason}", t.repair), None)
         } else if let LoadState::Error(code) = self.load {
             let reason = match &self.requested {
-                Some(path) => format!("{} — {}", file_name(path), t.error(code)),
+                Some(path) => format!("{} — {}", path.display(), t.error(code)),
                 None => t.dialog_error.to_string(),
             };
             (t.failed, reason, Some(t.open_other))
@@ -399,6 +439,13 @@ impl Viewer {
                         .focus(self.h(17))
                         .on_click(cx, |this, _, cx| this.open_dialog(cx)),
                 ),
+            );
+        }
+        if self.failure_side().is_some() {
+            body = body.child(
+                Button::secondary(p, "retry-empty", t.retry)
+                    .focus(self.h(46))
+                    .on_click(cx, |v, _, cx| v.retry_load(cx)),
             );
         }
         body
@@ -1053,12 +1100,17 @@ impl Viewer {
     }
 
     fn help_dialog(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> Dialog {
-        let mut rows = div().flex().flex_col().gap(px(4.0));
+        let mut rows = div().id("key-list").max_h(px(440.)).overflow_y_scroll().flex().flex_col().gap(px(4.0));
         for (name, keys) in [
             (t.open, "Ctrl+O"),
             (t.browse, "← / →"),
             (t.search, "Ctrl+F"),
             (t.inspect_hint, t.inspect),
+            (t.compare_keys, "S / W / A, B / X"),
+            (t.choose_other, "Ctrl+Shift+O"),
+            (t.tool_keys, "Ctrl+T / Ctrl+B / Ctrl+M"),
+            (t.reload, "F5"),
+            (t.photo_keys, "Ctrl+S / Ctrl+Shift+C"),
             (t.folder_select, "↑↓←→ / Enter"),
             (t.pin, "P"),
             (t.orbit, t.drag),
@@ -1074,7 +1126,7 @@ impl Viewer {
             (t.restore, "Esc"),
         ] {
             rows = rows.child(
-                row().child(div().flex_1().text_color(p.text).child(name)).child(
+                row().flex_none().child(div().flex_1().text_color(p.text).child(name)).child(
                     div()
                         .rounded(px(sizes::RADIUS_SMALL))
                         .px(px(8.0))
@@ -1087,7 +1139,7 @@ impl Viewer {
                 ),
             );
         }
-        Dialog::new(p, lang, "controls", t.controls, 500.0)
+        Dialog::new(p, lang, "controls", t.controls, 560.0)
             .state(self.help.clone())
             .focus_close(self.h(CLOSE_HELP))
             .child(rows.child(div().pt(px(8.0)).child(Note::new(p, "key-hint", t.key_hint))))
@@ -1104,6 +1156,7 @@ impl Render for Viewer {
         let settings = KitSettings::of(cx);
         let p = settings.palette(window);
         let t = text::get(settings.language);
+        self.send_guides(p, window);
         let bg = scene_bg(p);
         if self.last_bg != Some(bg) {
             self.worker.send(Cmd::SetBackground(bg));
@@ -1116,6 +1169,15 @@ impl Render for Viewer {
             self.search.update(cx, |input, cx| {
                 input.set_palette(p, cx);
                 input.set_localization(t.search, t.search_ph, cx);
+            });
+            self.tools.name.update(cx, |input, cx| {
+                input.set_palette(p, cx);
+                input.set_localization(t.book_name, t.book_example, cx);
+            });
+            self.tools.filter.update(cx, |input, cx| {
+                input.set_palette(p, cx);
+                input.set_localization(t.find_book, t.find_ph, cx);
+                input.set_clear_name(t.clear_search, cx);
             });
         }
         let mut root = div()
@@ -1140,6 +1202,9 @@ impl Render for Viewer {
                 root = root.child(self.folder_toolbar(p, t, cx));
             } else {
                 root = root.child(self.toolbar(p, t, cx));
+                if self.mode == Mode::Compare {
+                    root = root.child(self.comparison_bar(p, t, cx));
+                }
             }
             if self.info && self.mode != Mode::Folder {
                 root = root.child(
@@ -1162,7 +1227,9 @@ impl Render for Viewer {
         } else {
             let mut content = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row().child(self.viewport(p, t, cx));
             if !self.only {
-                if self.mode == Mode::Inspect {
+                if let Some(panel) = self.tools.panel {
+                    content = content.child(self.tools_panel(p, t, settings.language, panel, cx));
+                } else if self.mode == Mode::Inspect {
                     content = content.child(self.inspect_panel(p, t, settings.language, cx));
                 } else if let Some(scene) = &self.scene {
                     content = content.child(self.orientation(p, t, scene.state, cx));

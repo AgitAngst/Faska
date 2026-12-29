@@ -1,13 +1,27 @@
 //! Список соседних моделей в папке: порядок по именам, пропуск неподдерживаемых.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// PDAL объявляет расширение BIN для TerraScan. Обычный буфер glTF
+/// с тем же расширением нельзя передавать этому читателю даже для миниатюры:
+/// в F3D 3.5 это приводит к аварийному завершению процесса.
+pub fn standalone(path: &Path) -> bool {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin")) {
+        return true;
+    }
+    let mut header = [0; 16];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut header)).is_ok()
+        && header[8..12] == 970401u32.to_le_bytes()
+        && &header[12..16] == b"CXYZ"
+}
 
 pub fn is_supported(path: &Path, extensions: &HashSet<String>) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    extensions.contains(&ext.to_lowercase())
+    extensions.contains(&ext.to_lowercase()) && standalone(path)
 }
 
 /// Поддерживаемый файл папки с размером: карточка папки и лента показывают оба.
@@ -27,7 +41,7 @@ pub fn entries(path: &Path, extensions: &HashSet<String>) -> Vec<Entry> {
     };
     let mut out: Vec<Entry> = list
         .flatten()
-        .filter(|e| is_supported(&e.path(), extensions) && e.file_type().is_ok_and(|ft| ft.is_file()))
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()) && is_supported(&e.path(), extensions))
         .map(|e| Entry { bytes: e.metadata().map(|m| m.len()).unwrap_or(0), path: e.path() })
         .collect();
     out.sort_by_cached_key(|e| e.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
@@ -103,6 +117,24 @@ mod tests {
         assert_eq!(neighbour(&list, &dir.join("A.glb"), false).unwrap(), dir.join("C.OBJ"));
         assert_eq!(neighbour(&list, &dir.join("B.txt"), true).unwrap(), dir.join("A.glb"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_buffers_are_not_point_clouds() {
+        let dir = temp_dir("external");
+        let model = dir.join("plate.gltf");
+        let buffer = dir.join("mesh.BIN");
+        std::fs::write(&model, b"{}").unwrap();
+        std::fs::write(&buffer, [0; 512]).unwrap();
+        let exts = set(&["gltf", "bin"]);
+        assert_eq!(siblings(&model, &exts), [model]);
+        assert!(!standalone(&buffer));
+        let mut header = [0; 56];
+        header[8..12].copy_from_slice(&970401u32.to_le_bytes());
+        header[12..16].copy_from_slice(b"CXYZ");
+        std::fs::write(&buffer, header).unwrap();
+        assert!(is_supported(&buffer, &exts));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

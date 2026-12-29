@@ -1,8 +1,10 @@
 //! Состояние окна и его режимов, команды и обработка результатов потока F3D.
 
 mod text;
+mod tools;
 mod view;
 
+use self::tools::Tools;
 use crate::camera::{CamState, Gesture, History, V3, standard_view};
 use crate::files;
 use crate::inspect::Appearance;
@@ -15,6 +17,7 @@ use anvil_gpui::gpui::{
     Window,
 };
 use anvil_gpui::{DialogState, KitSettings, Lang, RasterIcon, SliderState, TextInput, install_key_guard};
+use faska::compare::{Comparison, Display, Layout, Pair, Segment, Side};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -39,6 +42,7 @@ pub(super) enum Mode {
     View,
     Folder,
     Inspect,
+    Compare,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -91,6 +95,11 @@ pub struct Viewer {
     search_focus: FocusHandle,
     search_applied: Option<(Lang, Rgba, Rgba, Rgba)>,
     scene: Option<Scene>,
+    other: Option<Scene>,
+    comparison: Comparison,
+    divider_slider: SliderState,
+    dragging_divider: bool,
+    tools: Tools,
     requested: Option<PathBuf>,
     load: LoadState,
     seq: u64,
@@ -124,6 +133,8 @@ impl Viewer {
         let palette0 = settings0.palette(window);
         let text0 = text::get(settings0.language);
         let search_focus = tab_stop_handle(cx);
+        let focus = std::array::from_fn(|_| tab_stop_handle(cx));
+        let tools = Tools::new(&focus, palette0, text0, cx);
         let this_weak = cx.weak_entity();
         let search = cx.new(|_cx| {
             TextInput::search(palette0, text0.search, text0.search_ph, text0.clear_search, search_focus.clone())
@@ -176,6 +187,11 @@ impl Viewer {
             search_focus,
             search_applied: None,
             scene: None,
+            other: None,
+            comparison: Comparison::default(),
+            divider_slider: SliderState::new(),
+            dragging_divider: false,
+            tools,
             requested: None,
             load: LoadState::Ready,
             seq: 0,
@@ -190,7 +206,7 @@ impl Viewer {
             selecting: false,
             _key_guard: install_key_guard(help.clone(), cx),
             help,
-            focus: std::array::from_fn(|_| tab_stop_handle(cx)),
+            focus,
             last_bg: None,
             rect: Rc::new(Cell::new([0; 4])),
             cube_bounds: Rc::new(Cell::new(None)),
@@ -198,10 +214,13 @@ impl Viewer {
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             this.update(cx, |view, cx| {
-                if view.worker.stopped() {
-                    return true;
+                if view.closing {
+                    return false;
                 }
                 view.closing = true;
+                view.tools.watch = None;
+                view.scene = None;
+                view.other = None;
                 // Поток миниатюр держит отправителя событий: без остановки
                 // канал не отключится и окно не закроется.
                 if let Some(service) = &view.thumb_service {
@@ -217,6 +236,7 @@ impl Viewer {
             .unwrap_or(true)
         });
         view.track_inspect_focus(window, cx);
+        view.track_tools_focus(window, cx);
         window.focus(&view.focus[view::VIEWPORT], cx);
         spawn_events(inbox, cx);
         if let Some(path) = initial {
@@ -243,6 +263,8 @@ impl Viewer {
     fn invalidate_navigation(&mut self) {
         self.revision += 1;
         self.pick_size = None;
+        self.tools.pick = None;
+        self.dragging_divider = false;
         self.gesture = None;
         self.wheel = None;
     }
@@ -257,7 +279,7 @@ impl Viewer {
     /// той же папки стрелки используют готовый список даже во время чтения.
     fn index_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(dir) = path.parent() else { return };
-        if self.extensions.is_empty() || self.folder.as_deref() == Some(dir) {
+        if self.extensions.is_empty() || self.folder.as_deref() == Some(dir) || !faska::resources::local_path(path) {
             return;
         }
         let folder = dir.to_owned();
@@ -270,7 +292,7 @@ impl Viewer {
         cx.spawn(async move |this, cx| {
             let list = task.await;
             let _ = this.update(cx, move |view, cx| {
-                if view.folder.as_ref() == Some(&folder) {
+                if !view.closing && view.folder.as_ref() == Some(&folder) {
                     view.siblings = list.iter().map(|e| e.path.clone()).collect();
                     view.folder_entries = list;
                     view.reset_folder_selection();
@@ -287,35 +309,38 @@ impl Viewer {
             return;
         }
         self.folder = None;
-        self.mode = Mode::View;
+        if self.mode != Mode::Compare {
+            self.set_mode(Mode::View, window, cx);
+        }
         window.focus(&self.focus[view::VIEWPORT], cx);
         self.request_load(path, cx);
         self.update_visibility();
     }
 
     fn request_load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let state = self.scene.as_ref().map(|scene| scene.state);
-        let view =
-            LoadView::Open { pin: state.filter(|_| self.pin), orthographic: state.is_some_and(|cam| cam.orthographic) };
-        self.start_load(path, view, cx);
+        self.open_on(self.selected_side(), path, None, cx);
     }
 
-    fn start_load(&mut self, path: PathBuf, view: LoadView, cx: &mut Context<Self>) {
+    fn start_load(&mut self, side: Side, path: PathBuf, view: LoadView, cx: &mut Context<Self>) {
         let start = Instant::now();
         let path = std::path::absolute(&path).unwrap_or(path);
         self.seq += 1;
         self.invalidate_navigation();
-        self.index_folder(&path, cx);
+        if side == self.selected_side() {
+            self.index_folder(&path, cx);
+        }
         self.requested = Some(path.clone());
         self.load = LoadState::Loading;
-        self.worker.send(Cmd::Load(Request { seq: self.seq, path, view, appearance: self.appearance, start }));
+        self.tools.pending[side] = Some(tools::Pending { seq: self.seq, view, path: path.clone() });
+        self.worker.send(Cmd::Load(Request { seq: self.seq, side, path, view, appearance: self.appearance, start }));
         cx.notify();
     }
 
     fn browse(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if let Some(base) = &self.requested
+        if let Some(base) =
+            self.tools.pending[self.selected_side()].as_ref().map(|p| p.path.as_path()).or(self.active_path())
             && let Some(next) = files::neighbour(&self.siblings, base, forward)
-            && next != *base
+            && next != base
         {
             self.request_load(next, cx);
         }
@@ -323,7 +348,7 @@ impl Viewer {
 
     /// Путь показанной (или загружаемой) модели — общая отметка папки и ленты.
     pub(super) fn active_path(&self) -> Option<&Path> {
-        self.scene.as_ref().map(|s| s.path.as_path()).or(self.requested.as_deref())
+        self.selected_scene().map(|s| s.path.as_path()).or(self.requested.as_deref())
     }
 
     pub(super) fn filtered_entries(&self) -> Vec<files::Entry> {
@@ -349,7 +374,14 @@ impl Viewer {
             return;
         }
         self.invalidate_navigation();
+        self.tools.panel = None;
+        if self.tools.measuring && self.tools.line.is_some_and(|l| l.last.is_none()) {
+            self.clear_measurement();
+        }
+        self.tools.measuring = false;
+        self.tools.aim = None;
         self.mode = mode;
+        self.sync_comparison(cx);
         match mode {
             Mode::Folder => {
                 self.only = false;
@@ -357,7 +389,7 @@ impl Viewer {
                 self.queue_thumbnails();
                 window.focus(&self.search_focus, cx);
             }
-            Mode::View | Mode::Inspect => window.focus(&self.focus[view::VIEWPORT], cx),
+            Mode::View | Mode::Inspect | Mode::Compare => window.focus(&self.focus[view::VIEWPORT], cx),
         }
         self.update_visibility();
         cx.notify();
@@ -366,6 +398,9 @@ impl Viewer {
     /// Заказывает миниатюры отсутствующих файлов папки новым поколением:
     /// события прежнего поколения интерфейс отбросит, поток — прервёт пакет.
     pub(super) fn queue_thumbnails(&mut self) {
+        if self.closing {
+            return;
+        }
         self.thumb_pending.clear();
         let paths: Vec<PathBuf> = self
             .folder_entries
@@ -374,7 +409,7 @@ impl Viewer {
             .map(|e| e.path.clone())
             .filter(|p| !self.thumbs.contains_key(p) && !self.thumb_failed.contains(p))
             .collect();
-        if paths.is_empty() {
+        if paths.is_empty() && self.thumb_service.is_none() {
             return;
         }
         if self.thumb_service.is_none() {
@@ -393,8 +428,13 @@ impl Viewer {
         if self.help.is_open() || self.selecting || self.closing || self.fatal.is_some() {
             return;
         }
-        self.mode = Mode::View;
-        if self.requested.as_ref() != Some(&path) || matches!(self.load, LoadState::Error(_)) {
+        if self.mode != Mode::Compare {
+            self.set_mode(Mode::View, window, cx);
+        }
+        if self.active_path() != Some(&path)
+            || matches!(self.load, LoadState::Error(_))
+            || self.tools.pending[self.selected_side()].is_some()
+        {
             self.request_load(path, cx);
         }
         window.focus(&self.focus[view::VIEWPORT], cx);
@@ -438,7 +478,13 @@ impl Viewer {
         }
         let sel = self.folder_sel.min(len - 1);
         let next = match key {
-            "left" => sel.wrapping_sub(1) % len,
+            "left" => {
+                if sel == 0 {
+                    len - 1
+                } else {
+                    sel - 1
+                }
+            }
             "right" => (sel + 1) % len,
             "up" => (sel + len - 4.min(len)) % len,
             "down" => (sel + 4.min(len)) % len,
@@ -538,7 +584,7 @@ impl Viewer {
         self.appearance = next;
         if reload && let Some(scene) = &self.scene {
             window.focus(&self.focus[view::VIEWPORT], cx);
-            self.start_load(scene.path.clone(), LoadView::RestoreMaterial(scene.state), cx);
+            self.start_load(Side::A, scene.path.clone(), LoadView::RestoreMaterial(scene.state), cx);
         } else {
             self.worker.send(Cmd::Appearance(next));
             cx.notify();
@@ -567,6 +613,10 @@ impl Viewer {
     }
 
     fn open_dialog(&mut self, cx: &mut Context<Self>) {
+        self.open_dialog_on(self.selected_side(), cx);
+    }
+
+    fn open_dialog_on(&mut self, side: Side, cx: &mut Context<Self>) {
         if self.selecting || self.help.is_open() || self.fatal.is_some() || self.closing {
             return;
         }
@@ -588,7 +638,12 @@ impl Viewer {
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(first) = paths.into_iter().next() {
-                            view.open_path(first, window, cx);
+                            if view.mode == Mode::Compare {
+                                view.open_on(side, first, None, cx);
+                                window.focus(&view.focus[view::VIEWPORT], cx);
+                            } else {
+                                view.open_path(first, window, cx);
+                            }
                         }
                     }
                     Ok(Ok(None)) => {}
@@ -607,7 +662,7 @@ impl Viewer {
         self.revision += 1;
         let size = self.size();
         self.pick_size = Some(size);
-        self.worker.send(Cmd::Pick { seq: self.seq, revision: self.revision, x, y, size });
+        self.worker.send(Cmd::Pick { seq: self.seq, revision: self.revision, x, y, layout: self.layout() });
     }
 
     fn zoom(&mut self, delta: i16, x: i32, y: i32) -> bool {
@@ -635,19 +690,21 @@ impl Viewer {
         false
     }
 
-    fn picked(&mut self, point: Option<V3>) -> bool {
+    fn picked(&mut self, version: Option<u64>, point: Option<V3>) -> bool {
         if self.pick_size.take() != Some(self.size()) || !self.can_navigate() {
             self.wheel = None;
             return false;
         }
+        if let Some(needed) = self.tools.pick.take() {
+            self.tools.pick_error = Segment::pick(&mut self.tools.line, needed, version, point).err();
+            return false;
+        }
+        let layout = self.layout();
         let Some(scene) = &mut self.scene else { return false };
         let before = scene.state;
         if let Some(wheel) = &mut self.wheel {
-            let (w, h) = wheel.size;
             let (x, y) = wheel.at;
-            let anchor = point.unwrap_or_else(|| {
-                before.point_on_focal_plane(x as f64 / w as f64, (y + 1) as f64 / h as f64, w as f64 / h as f64)
-            });
+            let anchor = point.or_else(|| layout.focal_point(before, x, y)).unwrap_or(before.focal);
             wheel.anchor = Some(anchor);
             scene.state.zoom_at_point(anchor, wheel.factor);
         } else if let Some(point) = point {
@@ -661,6 +718,17 @@ impl Viewer {
     }
 
     fn handle_input(&mut self, input: InputEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // При перепроверке источника щелчок по видимой сцене по-прежнему
+        // возвращает ей клавиатуру, в том числе для быстрой смены файла.
+        if matches!(input, InputEvent::Down { .. })
+            && self.load == LoadState::Loading
+            && self.scene.is_some()
+            && !self.selecting
+            && !self.help.is_open()
+            && self.mode != Mode::Folder
+        {
+            window.focus(&self.focus[view::VIEWPORT], cx);
+        }
         if !self.can_navigate() {
             return false;
         }
@@ -668,19 +736,41 @@ impl Viewer {
             InputEvent::Down { button, x, y, shift } => {
                 window.focus(&self.focus[view::VIEWPORT], cx);
                 self.invalidate_navigation();
+                if button == MouseButton::Left && !shift {
+                    if self.layout().divider_hit(x, window.scale_factor()) {
+                        self.dragging_divider = true;
+                        return false;
+                    }
+                    if self.tools.measuring {
+                        self.measure_at(x, y);
+                        return false;
+                    }
+                }
                 self.gesture =
                     Some(Gesture { pan: shift || button == MouseButton::Middle, last: (x, y), started: false });
             }
             InputEvent::Move { x, y, middle, shift } => {
+                if self.dragging_divider {
+                    self.comparison.drag_to(x, self.size().0);
+                    self.worker.send(Cmd::Compare(Some(self.comparison)));
+                    return false;
+                }
                 let height = self.size().1;
                 if let (Some(gesture), Some(scene)) = (&mut self.gesture, &mut self.scene) {
                     return gesture.move_to((x, y), middle || shift, height, &mut scene.state, &mut self.history);
                 }
             }
-            InputEvent::Up => self.gesture = None,
+            InputEvent::Up => {
+                self.gesture = None;
+                self.dragging_divider = false;
+            }
             InputEvent::DoubleClick { x, y } => {
                 self.invalidate_navigation();
-                self.request_pick(x, y);
+                if self.tools.measuring {
+                    self.measure_at(x, y);
+                } else {
+                    self.request_pick(x, y);
+                }
             }
             InputEvent::Wheel { delta, x, y } => return self.zoom(delta, x, y),
         }
@@ -701,34 +791,22 @@ impl Viewer {
                     }
                 }
                 Evt::Version(v) => self.version = v,
-                Evt::Loaded { seq, scene, restored_material } if seq == self.seq => {
+                Evt::Result(result) => {
                     changed = false;
-                    self.scene = Some(scene);
-                    if !restored_material {
-                        self.history.clear();
-                    }
-                    self.load = LoadState::Ready;
+                    self.finish_load(*result, cx);
                 }
-                Evt::Failed { seq, path, error, retained, appearance } if seq == self.seq => {
-                    changed = false;
-                    if self.scene.as_ref().map(|s| &s.path) != retained.as_ref().map(|s| &s.path) {
-                        self.history.clear();
-                    }
-                    self.scene = retained;
-                    self.appearance = appearance;
-                    self.requested = Some(path);
-                    self.load = LoadState::Error(error);
-                }
+                Evt::Captured(result) => self.finish_capture(result, cx),
                 Evt::Fitted { seq, revision, state } if seq == self.seq && revision == self.revision => {
                     if let Some(scene) = &mut self.scene
                         && state != scene.state
                     {
                         self.history.record(scene.state);
                         scene.state = state;
+                        changed = true;
                     }
                 }
-                Evt::Picked { seq, revision, point } if seq == self.seq && revision == self.revision => {
-                    changed |= self.picked(point);
+                Evt::Picked { seq, revision, version, point } if seq == self.seq && revision == self.revision => {
+                    changed |= self.picked(version, point);
                 }
                 Evt::Thumbnail { generation, path, raw } => {
                     if generation == self.thumb_generation {
@@ -745,12 +823,17 @@ impl Viewer {
                                 self.thumb_failed.insert(path.clone());
                             }
                         }
+                        self.thumb_pending.remove(&path);
                     }
-                    self.thumb_pending.remove(&path);
                 }
                 Evt::Dropped(path) => self.open_path(path, window, cx),
                 Evt::Input(input) => {
-                    if changed && matches!(input, InputEvent::DoubleClick { .. } | InputEvent::Wheel { .. }) {
+                    if changed
+                        && matches!(
+                            input,
+                            InputEvent::Down { .. } | InputEvent::DoubleClick { .. } | InputEvent::Wheel { .. }
+                        )
+                    {
                         self.send_camera();
                         changed = false;
                     }
@@ -760,6 +843,7 @@ impl Viewer {
                     self.fatal = Some(msg);
                     self.load = LoadState::Ready;
                     self.scene = None;
+                    self.other = None;
                 }
                 _ => {}
             }
@@ -775,7 +859,17 @@ impl Viewer {
         if self.help.is_open() || self.closing || self.selecting || key.modifiers.control || key.modifiers.alt {
             return;
         }
+        if self.measure_key(key.key.as_str(), key.modifiers.shift) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         match key.key.as_str() {
+            "a" | "ф" if self.mode == Mode::Compare => self.show_comparison(Display::Full(Side::A), cx),
+            "b" | "и" if self.mode == Mode::Compare => self.show_comparison(Display::Full(Side::B), cx),
+            "w" | "ц" if self.mode == Mode::Compare => self.show_comparison(Display::Wipe, cx),
+            "s" | "ы" if self.mode == Mode::Compare => self.show_comparison(Display::Beside, cx),
+            "x" | "ч" if self.mode == Mode::Compare => self.swap_models(cx),
             "left" => self.browse(false, cx),
             "right" => self.browse(true, cx),
             "home" => self.go_home(cx),
@@ -802,6 +896,8 @@ impl Viewer {
             self.toggle_help(window, cx);
         } else if self.help.is_open() {
             return;
+        } else if self.tools_key(event, window, cx) {
+            // Ввод в панели и команды инструментов обработаны до клавиш сцены.
         } else if key.modifiers.control && matches!(key.key.as_str(), "f" | "F" | "k" | "K" | "а" | "А" | "к" | "К")
         {
             if self.mode == Mode::Folder {

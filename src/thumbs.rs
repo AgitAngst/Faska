@@ -130,10 +130,21 @@ fn run(
                 break;
             }
             window.pump();
-            let raw = {
+            let source = faska::resources::prepare_until(path, || {
+                stop.load(Ordering::Acquire) || latest.load(Ordering::Acquire) != job.generation
+            });
+            if stop.load(Ordering::Acquire) || latest.load(Ordering::Acquire) != job.generation {
+                break;
+            }
+            let raw = source.ok().and_then(|source| {
                 let _guard = crate::f3d::f3d_lock();
-                render_one(engine, job.bg, path)
-            };
+                let frame = render_one(engine, job.bg, source.path());
+                engine.clear_scene();
+                frame
+            });
+            if stop.load(Ordering::Acquire) || latest.load(Ordering::Acquire) != job.generation {
+                break;
+            }
             if events.send(Evt::Thumbnail { generation: job.generation, path: path.clone(), raw }).is_err() {
                 return;
             }

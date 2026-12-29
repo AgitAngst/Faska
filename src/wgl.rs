@@ -3,7 +3,8 @@
 //! окна используем принадлежащее главному окну всплывающее окно без активации.
 
 use crate::worker::{Evt, InputEvent, MouseButton};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, OsString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -110,27 +111,37 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn wglCreateContext(dc: Handle) -> Handle;
     fn wglMakeCurrent(dc: Handle, ctx: Handle) -> c_int;
+    fn wglGetCurrentContext() -> Handle;
     fn wglDeleteContext(ctx: Handle) -> c_int;
     fn wglGetProcAddress(name: *const c_char) -> *const c_void;
     fn glGetString(name: u32) -> *const c_char;
 }
 
-thread_local! {
-    static EVENTS: RefCell<Option<Sender<Evt>>> = const { RefCell::new(None) };
-    static DIRTY: Cell<bool> = const { Cell::new(false) };
+#[derive(Default)]
+struct Input {
+    events: Option<Sender<Evt>>,
+    dirty: bool,
+    pressed: bool,
 }
 
-fn send(event: Evt) {
-    EVENTS.with(|tx| {
-        if let Some(tx) = tx.borrow().as_ref() {
-            let _ = tx.send(event);
-        }
-    });
+thread_local! {
+    static INPUT: RefCell<HashMap<Handle, Input>> = RefCell::new(HashMap::new());
+}
+
+fn window_state<T>(hwnd: Handle, f: impl FnOnce(&mut Input) -> T) -> Option<T> {
+    INPUT.with(|windows| windows.borrow_mut().get_mut(&hwnd).map(f))
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: Handle, message: u32, w: usize, l: isize) -> isize {
     let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
     let shift = w & 4 != 0;
+    let send = |event| {
+        window_state(hwnd, |s| {
+            if let Some(tx) = &s.events {
+                let _ = tx.send(event);
+            }
+        });
+    };
     let input = |ev| send(Evt::Input(ev));
     unsafe {
         match message {
@@ -139,11 +150,14 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, message: u32, w: usize, l: isiz
                 let mut paint = Paint::default();
                 BeginPaint(hwnd, &mut paint);
                 EndPaint(hwnd, &paint);
-                DIRTY.set(true);
+                window_state(hwnd, |s| s.dirty = true);
             }
-            0x0005 => DIRTY.set(true), // WM_SIZE
-            0x0201 | 0x0207 => {
+            0x0005 => {
+                window_state(hwnd, |s| s.dirty = true);
+            }
+            0x0201 | 0x0207 if window_state(hwnd, |s| s.events.is_some()) == Some(true) => {
                 SetCapture(hwnd);
+                window_state(hwnd, |s| s.pressed = true);
                 let button = if message == 0x0207 { MouseButton::Middle } else { MouseButton::Left };
                 input(InputEvent::Down { button, x, y, shift });
             }
@@ -162,7 +176,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, message: u32, w: usize, l: isiz
                     ReleaseCapture(); // WM_CAPTURECHANGED завершит жест
                 }
             }
-            0x0215 => input(InputEvent::Up), // Включая потерю захвата за границами окна.
+            0x0215 => {
+                if window_state(hwnd, |s| std::mem::take(&mut s.pressed)) == Some(true) {
+                    input(InputEvent::Up);
+                }
+            }
             0x0203 if !shift => input(InputEvent::DoubleClick { x, y }),
             0x020A => {
                 let mut pt = [x, y];
@@ -207,7 +225,6 @@ impl GlWindow {
             ctx: null_mut(),
             old_dpi: unsafe { SetThreadDpiAwarenessContext(-4isize as Handle) }, // PER_MONITOR_AWARE_V2
         };
-        EVENTS.with(|tx| *tx.borrow_mut() = events);
         unsafe {
             let name: Vec<_> = "FaskaViewport\0".encode_utf16().collect();
             let instance = GetModuleHandleW(null());
@@ -243,6 +260,9 @@ impl GlWindow {
             if window.hwnd.is_null() {
                 return Err(format!("CreateWindowExW failed ({})", GetLastError()));
             }
+            INPUT.with(|windows| {
+                windows.borrow_mut().insert(window.hwnd, Input { events, ..Default::default() });
+            });
             if owner != 0 {
                 DragAcceptFiles(window.hwnd, 1);
             }
@@ -279,7 +299,7 @@ impl GlWindow {
                 DispatchMessageW(&msg);
             }
         }
-        DIRTY.replace(false)
+        window_state(self.hwnd, |s| std::mem::take(&mut s.dirty)).unwrap_or(false)
     }
 
     /// Соседние приложения перекрывают окно сцены штатно, в том же порядке,
@@ -312,6 +332,38 @@ impl GlWindow {
         unsafe { SwapBuffers(self.dc) != 0 }
     }
 
+    pub fn activate(&self) -> bool {
+        unsafe { wglMakeCurrent(self.dc, self.ctx) != 0 }
+    }
+
+    /// Движки рисуют в один задний буфер по очереди. Состояние OpenGL
+    /// изолировано: один HGLRC на движок и отдельный — для совмещения.
+    pub fn context(&self) -> Result<GlContext<'_>, String> {
+        let ctx = unsafe { wglCreateContext(self.dc) };
+        if ctx.is_null() {
+            return Err("Cannot create scene context".into());
+        }
+        let context = GlContext { window: self, ctx };
+        if !context.activate() {
+            return Err("Cannot activate scene context".into());
+        }
+        Ok(context)
+    }
+
+    #[cfg(test)]
+    pub fn test_input(&self) {
+        unsafe { wnd_proc(self.hwnd, 0x0203, 1, (10 << 16) + 12) };
+    }
+
+    #[cfg(test)]
+    pub fn test_capture_loss(&self) {
+        unsafe {
+            wnd_proc(self.hwnd, 0x0201, 1, (20 << 16) + 21);
+            wnd_proc(self.hwnd, 0x0215, 0, 0);
+            ReleaseCapture();
+        }
+    }
+
     pub fn driver(&self) -> String {
         unsafe {
             let name = glGetString(0x1F01); // GL_RENDERER
@@ -328,12 +380,38 @@ impl GlWindow {
     }
 }
 
+pub struct GlContext<'a> {
+    window: &'a GlWindow,
+    ctx: Handle,
+}
+
+impl GlContext<'_> {
+    pub fn activate(&self) -> bool {
+        unsafe { wglGetCurrentContext() == self.ctx || wglMakeCurrent(self.window.dc, self.ctx) != 0 }
+    }
+}
+
+impl Drop for GlContext<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if wglGetCurrentContext() == self.ctx && !self.window.activate() {
+                wglMakeCurrent(null_mut(), null_mut());
+            }
+            if wglDeleteContext(self.ctx) == 0 {
+                eprintln!("wglDeleteContext failed: {}", GetLastError());
+            }
+        }
+    }
+}
+
 impl Drop for GlWindow {
     fn drop(&mut self) {
-        EVENTS.with(|tx| *tx.borrow_mut() = None);
+        INPUT.with(|windows| windows.borrow_mut().remove(&self.hwnd));
         unsafe {
             if !self.ctx.is_null() {
-                wglMakeCurrent(null_mut(), null_mut());
+                if wglGetCurrentContext() == self.ctx {
+                    wglMakeCurrent(null_mut(), null_mut());
+                }
                 wglDeleteContext(self.ctx);
             }
             if !self.dc.is_null() {

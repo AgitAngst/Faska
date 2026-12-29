@@ -40,4 +40,6 @@ jobs:
       - name: Lint
         run: cargo clippy -j 4 --all-targets --workspace --locked -- -D warnings
       - name: Run unit tests
+        env:
+          FASKA_TEST_RUNNER: ${{ runner.environment }}
         run: cargo test -j 4 --workspace --locked
