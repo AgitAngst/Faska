@@ -91,6 +91,9 @@ favorites, a persistent thumbnail cache and an optional File Explorer command.
   are rebuilt. If disk storage is unavailable, visible previews still work
   in memory.
 - Inspect usage and clear the 512 MiB cache under **Folder → Cache**.
+  When the cache fills up, the least recently used previews are removed first.
+  Successive reads and writes within one process keep their order even when
+  the system clock returns the same time twice or moves backwards.
   Clearing cancels old work and keeps visible previews. Scrolling then uses
   memory until the list, folder or background changes.
 - Use **Ctrl+D** to toggle a favorite and **Ctrl+Shift+D** to open the

@@ -51,9 +51,9 @@ const ENTRY_MAGIC: &[u8; 8] = b"FASKTHMB";
 /// Длина неподвижной части заголовка записи; за ней — строки версии F3D
 /// и расширения, затем пиксели.
 const FIXED_HEADER_LEN: u64 = 96;
-/// Смещение поля `last_used_ms` в заголовке: оно обновляется при чтении
+/// Поле `last_used_ns` в заголовке: оно обновляется при чтении
 /// отдельной короткой записью и не входит в контрольную сумму пикселей.
-const LAST_USED_OFFSET: u64 = 64;
+const LAST_USED: std::ops::Range<usize> = 64..72;
 /// Пределы миниатюры: размеры кадра и объём пикселей одной записи.
 const MAX_DIM: u32 = 16_384;
 const MAX_PIXEL_BYTES: u64 = 512 * 1024 * 1024;
@@ -295,8 +295,16 @@ fn checksum(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0)
+/// Общая метка для всех ключей и экземпляров кэша в процессе. Если часы
+/// не сдвинулись или пошли назад, порядок обращений сохраняем шагом в 1 нс.
+fn access_stamp(now: SystemTime) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let nanos = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let wall = u64::try_from(nanos).unwrap_or(u64::MAX);
+    let next = |last: u64| wall.max(last.saturating_add(1));
+    let previous = LAST.update(Relaxed, Relaxed, next);
+    next(previous)
 }
 
 // ---------------------------------------------------------------------
@@ -306,13 +314,13 @@ fn now_ms() -> u64 {
 /// Заголовок записи, разобранный из её первых байтов (без пикселей).
 struct Header {
     key: ThumbKey,
-    last_used_ms: u64,
+    last_used_ns: u64,
     pixel_len: u64,
     pixel_checksum: u64,
     header_len: u64,
 }
 
-fn build_entry(key: &ThumbKey, rgba: &[u8], last_used_ms: u64) -> Vec<u8> {
+fn build_entry(key: &ThumbKey, rgba: &[u8]) -> Vec<u8> {
     let header_len = FIXED_HEADER_LEN + key.f3d_version.len() as u64 + key.extension.len() as u64;
     let mut out = Vec::with_capacity((header_len as usize).saturating_add(rgba.len()));
     out.extend_from_slice(ENTRY_MAGIC);
@@ -325,7 +333,8 @@ fn build_entry(key: &ThumbKey, rgba: &[u8], last_used_ms: u64) -> Vec<u8> {
         out.extend_from_slice(&c.to_bits().to_le_bytes());
     }
     out.extend_from_slice(&key.builder_version.to_le_bytes());
-    out.extend_from_slice(&last_used_ms.to_le_bytes());
+    debug_assert_eq!(out.len(), LAST_USED.start);
+    out.extend_from_slice(&0u64.to_le_bytes()); // Метку ставим под блокировкой перед публикацией.
     out.extend_from_slice(&(rgba.len() as u64).to_le_bytes());
     out.extend_from_slice(&checksum(rgba).to_le_bytes());
     out.extend_from_slice(&(key.f3d_version.len() as u16).to_le_bytes());
@@ -364,7 +373,7 @@ fn parse_header(bytes: &[u8], file_len: u64) -> Option<Header> {
         *slot = f64::from_bits(bits);
     }
     let builder_version = u32::from_le_bytes(bytes[60..64].try_into().ok()?);
-    let last_used_ms = u64::from_le_bytes(bytes[64..72].try_into().ok()?);
+    let last_used_ns = u64::from_le_bytes(bytes[LAST_USED].try_into().ok()?);
     let pixel_len = u64::from_le_bytes(bytes[72..80].try_into().ok()?);
     let pixel_checksum = u64::from_le_bytes(bytes[80..88].try_into().ok()?);
     let f3d_len = u16::from_le_bytes(bytes[88..90].try_into().ok()?) as u64;
@@ -400,7 +409,7 @@ fn parse_header(bytes: &[u8], file_len: u64) -> Option<Header> {
     if key.extension != extension {
         return None;
     }
-    Some(Header { key, last_used_ms, pixel_len, pixel_checksum, header_len })
+    Some(Header { key, last_used_ns, pixel_len, pixel_checksum, header_len })
 }
 
 /// Готовая миниатюра из кэша: пиксели RGBA, строки сверху вниз.
@@ -438,7 +447,7 @@ struct ScannedEntry {
     file_len: u64,
     /// Момент последнего использования; у повреждённой записи — 0
     /// (вытесняется первой).
-    last_used_ms: u64,
+    last_used_ns: u64,
 }
 
 /// Кэш удаляет и помечает лишь собственные файлы. В частности, путь к
@@ -549,13 +558,10 @@ impl ThumbCache {
         if header.key != expected.key || header.pixel_checksum != expected.pixel_checksum {
             return;
         }
-        let previous_ms = header.last_used_ms;
-        let now = now_ms();
-        let value = if now > previous_ms { now } else { previous_ms.saturating_add(1) };
-        if file.seek(SeekFrom::Start(LAST_USED_OFFSET)).is_err() {
+        if file.seek(SeekFrom::Start(LAST_USED.start as u64)).is_err() {
             return;
         }
-        let _ = file.write_all(&value.to_le_bytes());
+        let _ = file.write_all(&access_stamp(SystemTime::now()).to_le_bytes());
     }
 
     /// Сохранить миниатюру по ключу.
@@ -577,7 +583,7 @@ impl ThumbCache {
         if !is_current() {
             return Ok(PutOutcome::StaleGeneration);
         }
-        let bytes = build_entry(key, rgba, now_ms());
+        let mut bytes = build_entry(key, rgba);
         if bytes.len() as u64 > self.limit_bytes {
             return Ok(PutOutcome::ExceedsLimit);
         }
@@ -594,6 +600,7 @@ impl ThumbCache {
         }
         let target = self.entry_path(key);
         check_location(&target, false)?;
+        bytes[LAST_USED].copy_from_slice(&access_stamp(SystemTime::now()).to_le_bytes());
         if !atomic_file::write_cache(&target, &bytes, is_current)? {
             return Ok(PutOutcome::StaleGeneration);
         }
@@ -636,9 +643,9 @@ impl ThumbCache {
             return Ok(());
         }
         for entry in &mut entries {
-            entry.last_used_ms = read_header(&entry.path, entry.file_len).map_or(0, |h| h.last_used_ms);
+            entry.last_used_ns = read_header(&entry.path, entry.file_len).map_or(0, |h| h.last_used_ns);
         }
-        entries.sort_by(|a, b| a.last_used_ms.cmp(&b.last_used_ms).then_with(|| a.name.cmp(&b.name)));
+        entries.sort_by(|a, b| a.last_used_ns.cmp(&b.last_used_ns).then_with(|| a.name.cmp(&b.name)));
         for entry in &entries {
             if total <= self.limit_bytes {
                 break;
@@ -719,7 +726,7 @@ impl ThumbCache {
             }
             let path = entry.path();
             let file_len = meta.len();
-            out.push(ScannedEntry { path, name, file_len, last_used_ms: 0 });
+            out.push(ScannedEntry { path, name, file_len, last_used_ns: 0 });
         }
         Ok(out)
     }
@@ -1170,13 +1177,42 @@ mod tests {
         let one = unlimited.stats().unwrap().bytes / 2;
         assert!(one > 0);
         let limited = ThumbCache::with_limit(tmp.profile(), one * 2);
+        let stamp = |k| read_header(&limited.entry_path(k), one).unwrap().last_used_ns;
+        assert!(stamp(&a) < stamp(&b));
         // Использование A делает B самым давним.
         assert!(limited.get(&a).unwrap().is_some());
+        assert!(stamp(&b) < stamp(&a));
         limited.put(&c, &data, &|| true).unwrap();
+        assert!(stamp(&a) < stamp(&c));
         assert!(limited.get(&a).unwrap().is_some(), "недавняя запись сохранена");
         assert_eq!(limited.get(&b).unwrap(), None, "давняя запись вытеснена");
         assert!(limited.get(&c).unwrap().is_some(), "новая запись сохранена");
         assert!(limited.stats().unwrap().bytes <= one * 2);
+    }
+
+    #[test]
+    fn eviction_preserves_access_order_when_clock_stalls_or_rewinds() {
+        let tmp = TempDir::new("evict-clock");
+        let cache = tmp.cache();
+        std::fs::create_dir_all(cache.dir()).unwrap();
+        let (a, b, c) = (key(101), key(102), key(103));
+        let data = pixels(4, 4, 4);
+        let tick = UNIX_EPOCH + Duration::from_millis(1001);
+        let earlier = tick - Duration::from_millis(1);
+        // Запись B и чтение A в один такт. При равенстве меток сортировка
+        // по имени ошибочно вытеснила бы A. Затем часы переводятся назад.
+        assert!(a.file_name() < b.file_name());
+        for (key, time) in [(&a, earlier), (&b, tick), (&a, tick), (&c, earlier)] {
+            let mut entry = build_entry(key, &data);
+            entry[LAST_USED].copy_from_slice(&access_stamp(time).to_le_bytes());
+            std::fs::write(cache.entry_path(key), entry).unwrap();
+        }
+        let one = cache.stats().unwrap().bytes / 3;
+        let limited = ThumbCache::with_limit(tmp.profile(), one * 2);
+        assert_eq!(limited.trim().unwrap(), CacheStats { entries: 2, bytes: one * 2 });
+        assert!(!limited.entry_path(&b).exists());
+        assert_eq!(limited.get(&a).unwrap().unwrap().rgba, data);
+        assert_eq!(limited.get(&c).unwrap().unwrap().rgba, data);
     }
 
     #[test]
@@ -1256,7 +1292,7 @@ mod tests {
         let k = key(2);
         let pixels = pixels(4, 4, 4);
         let original = tmp.path().join("original");
-        let bytes = build_entry(&k, &pixels, 1);
+        let bytes = build_entry(&k, &pixels);
         std::fs::write(&original, &bytes).unwrap();
         std::fs::create_dir_all(cache.dir()).unwrap();
         let file = cache.entry_path(&k);
