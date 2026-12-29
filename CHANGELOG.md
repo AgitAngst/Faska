@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.3.1
+
+**Faska** is the new name of the Windows 3D model viewer previously called F3D UI.
+This first public release includes View, Folder and Inspect. Open a model, press **P**
+to pin the camera and use the arrow keys to browse revisions from the same angle.
+
+### Install or upgrade
+
+- Install [F3D 3.5.0 for Windows x64](https://github.com/f3d-app/f3d/releases/tag/v3.5.0)
+  separately. Extract `faska-0.3.1-windows-x64.zip` and run `faska.exe`.
+- Update shortcuts and scripts that refer to `f3d-ui.exe`. The Cargo package, library
+  and binary are now named `faska`. The command-line options and the `F3D_BIN_DIR`,
+  `F3D_UI_PERF` and `F3D_UI_DEBUG` environment variables are unchanged.
+
+### Changed
+
+- The header and the Windows title bar show Faska in both languages. Launching the
+  viewer and switching languages now use the same translated window title.
+- The benchmark usage message uses the executable name from Cargo. The render engine,
+  supported file readers and camera controls are unchanged.
+- The English README covers installation, model navigation and building from source.
+  The Russian guide includes the updated commands and release procedure.
+- GitHub Actions checks the current changelog entry, formatting, Clippy and unit tests
+  on Windows and Linux. The Windows package includes third-party notices and ships
+  with a separate `SHA256SUMS` file.
+
+### Verification
+
+- Passed formatting, Windows and Linux Clippy checks, 28 unit tests and five Windows
+  rendering tests with F3D 3.5.0. Verified the ZIP checksum and ran the extracted viewer.
+- Checked the English and Russian window titles in light and dark themes at 1440 × 900
+  and 1040 × 640. Switching languages preserved the camera and the loaded model.
+- Opened a GLB from a path containing spaces, recovered from a missing file in the
+  same window and verified the model's checksum. Tested `--bench` with a model and
+  with an empty file list.
+
 ## 0.3.0
 
 Inspect mode adds material and lighting controls to the existing viewer. The changes apply to

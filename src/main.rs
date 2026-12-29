@@ -14,11 +14,11 @@ mod wgl;
 mod worker;
 
 #[cfg(windows)]
-use f3d_ui::{camera, cube, files, inspect, util};
+use faska::{camera, cube, files, inspect, util};
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
-    eprintln!("F3D UI requires Windows x64 and an installed F3D 3.5 runtime.");
+    eprintln!("Faska requires Windows x64 and an installed F3D 3.5 runtime.");
     std::process::ExitCode::FAILURE
 }
 
@@ -33,7 +33,7 @@ fn main() {
     if let Some(pos) = args.iter().position(|a| a == "--bench") {
         let files: Vec<PathBuf> = args[pos + 1..].iter().map(PathBuf::from).collect();
         if files.is_empty() {
-            eprintln!("usage: f3d-ui --bench <model> [model...]");
+            eprintln!("usage: {} --bench <model> [model...]", env!("CARGO_BIN_NAME"));
             std::process::exit(2);
         }
         std::process::exit(bench::run(&files, 1280, 720));
@@ -60,11 +60,7 @@ fn main() {
         i += 1;
     }
 
-    let title: &'static str = match settings.language {
-        Lang::Ru => "F3D UI — просмотр моделей",
-        Lang::En => "F3D UI — model viewer",
-    };
-    run(title, settings, move |_settings, window, cx| {
+    run(app::window_title(settings.language), settings, move |_settings, window, cx| {
         let parent = anvil_gpui::taskbar::window_handle(window).unwrap_or(0);
         let worker = worker::WorkerHandle::spawn(parent);
         cx.new(|cx| app::Viewer::with(worker, window, initial, cx))

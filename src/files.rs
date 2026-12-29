@@ -83,7 +83,7 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("f3d-ui-test-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("faska-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

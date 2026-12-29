@@ -14,5 +14,5 @@ fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "0".to_string());
-    println!("cargo:rustc-env=F3D_UI_BUILD={count}");
+    println!("cargo:rustc-env=FASKA_BUILD={count}");
 }

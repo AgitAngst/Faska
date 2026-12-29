@@ -182,7 +182,7 @@ mod tests {
         // «Буква Г»: нижняя перекладина во всю ширину и левый столбец вверх.
         // Камера «спереди» смотрит вдоль +Z, вверх — +Y: в миниатюре правый
         // нижний угол светлый (перекладина), правый верхний — фон.
-        let dir = std::env::temp_dir().join(format!("f3d-ui-thumb-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("faska-thumb-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fixture = dir.join("угол.obj");
         std::fs::write(

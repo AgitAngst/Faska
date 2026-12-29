@@ -495,7 +495,7 @@ mod tests {
     #[ignore = "Requires a Windows desktop with WGL and F3D 3.5"]
     fn material_reload_keeps_the_resident_scene_on_missing_file() {
         let _guard = crate::f3d::f3d_lock();
-        let dir = std::env::temp_dir().join(format!("f3d-ui-reload-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("faska-reload-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("plate.obj");
         let model = "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nf 1 2 3 4\n";

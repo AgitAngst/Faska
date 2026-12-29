@@ -23,6 +23,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+pub(super) fn window_title(lang: Lang) -> &'static str {
+    text::get(lang).title
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum LoadState {
     Ready,

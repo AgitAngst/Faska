@@ -3,6 +3,8 @@
 use crate::worker::LoadError;
 use anvil_gpui::Lang;
 
+pub(super) const BRAND: &str = "Faska";
+
 macro_rules! messages {
     ($($key:ident: $ru:literal, $en:literal;)*) => {
         pub(super) struct Text {
@@ -23,7 +25,7 @@ macro_rules! messages {
 }
 
 messages! {
-    title: "F3D UI — просмотр моделей", "F3D UI — model viewer";
+    title: "Faska — просмотр моделей", "Faska — model viewer";
     view: "Просмотр", "View";
     viewport: "Область модели", "Model viewport";
     language: "Язык", "Language";
@@ -145,4 +147,11 @@ impl Text {
             LoadError::Render => self.render_error,
         }
     }
+}
+
+#[test]
+fn window_titles_keep_the_brand_in_both_languages() {
+    assert_eq!(BRAND, "Faska");
+    assert_eq!(super::window_title(Lang::Ru), format!("{BRAND} — просмотр моделей"));
+    assert_eq!(super::window_title(Lang::En), format!("{BRAND} — model viewer"));
 }

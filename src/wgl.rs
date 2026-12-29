@@ -209,7 +209,7 @@ impl GlWindow {
         };
         EVENTS.with(|tx| *tx.borrow_mut() = events);
         unsafe {
-            let name: Vec<_> = "F3dUiViewport\0".encode_utf16().collect();
+            let name: Vec<_> = "FaskaViewport\0".encode_utf16().collect();
             let instance = GetModuleHandleW(null());
             let class = WndClass {
                 style: 0x0200 | 0x0008, // CS_OWNDC | CS_DBLCLKS

@@ -1,14 +1,14 @@
 ---
 type: Documentation
-title: Документация F3D UI
+title: Документация Faska
 ---
 
-# F3D UI — документация
+# Faska — документация
 
 Просмотрщик локальных 3D-моделей: Rust, интерфейс Anvil (`gpui-kit-v0.2.0`), рендер — установленная
 libf3d 3.5.0 по C API. Исходные файлы открываются только для чтения.
 
-Версия программы: 0.3.0
+Версия программы: 0.3.1
 
 ## Что уже работает
 
@@ -33,24 +33,40 @@ libf3d 3.5.0 по C API. Исходные файлы открываются то
 Вид окна — [гайдлайн интерфейса](ui-guideline.md). План и этапы — [SPEC.md](../SPEC.md),
 состояние и непроверенное — [HANDOFF.md](../HANDOFF.md).
 
-## Как собрать и запустить
+## Установка и запуск
 
-Нужны Git, rustup с тулчейном из `rust-toolchain.toml` (1.100.1), MSVC и Windows SDK,
-а также установленный F3D 3.5.0 (на этой машине — `C:\Program Files\F3D`).
+Установите [F3D 3.5.0 для Windows x64](https://github.com/f3d-app/f3d/releases/tag/v3.5.0).
+Скачайте `faska-X.Y.Z-windows-x64.zip` из [выпуска Faska](https://github.com/AgitAngst/Faska/releases/latest),
+сверьте SHA-256 с `SHA256SUMS`, распакуйте и запустите `faska.exe`. Движок устанавливается отдельно.
+При переходе со сборки `f3d-ui.exe` обновите путь в ярлыках и скриптах.
+Если Windows сообщает об отсутствии `VCRUNTIME140.dll`, установите
+[распространяемый пакет Microsoft Visual C++ для x64](https://learn.microsoft.com/ru-ru/cpp/windows/latest-supported-vc-redist).
 
 ```powershell
-cargo run -- --open <путь-к-модели>
-cargo build --release --locked
+.\faska.exe --ru --light --open "C:\Models\Demo Model.glb"
 ```
 
-Библиотека `f3d_c_api.dll` ищется в порядке: каталог из переменной `F3D_BIN_DIR`, рядом с exe,
-`C:\Program Files\F3D\bin`, затем PATH процесса. Если библиотека не нашлась или движок не создался,
+## Сборка из исходников
+
+Нужны Git, rustup с версией Rust из `rust-toolchain.toml` (1.100.1), MSVC и Windows SDK.
+Для запуска просмотрщика и тестов WGL нужен установленный F3D 3.5.0.
+
+```powershell
+cargo run --locked -- --open "C:\Models\Demo Model.glb"
+cargo build --release --locked
+.\target\release\faska.exe
+```
+
+Библиотека `f3d_c_api.dll` ищется в порядке: абсолютный путь из переменной `F3D_BIN_DIR`, рядом с exe,
+`C:\Program Files\F3D\bin`, затем абсолютные пути в `PATH` процесса. Если библиотека не нашлась или движок не создался,
 приложение покажет причину в области просмотра.
 
 Флаги запуска: `--ru`/`--en`, `--light`/`--dark`/`--system`, `--open <путь>`.
-Замер загрузки и рендера без окна: `f3d-ui.exe --bench <модель...>`.
+Замер загрузки и рендера без видимого окна: `faska.exe --bench <модель...>`.
 Журнал кадров при работе окна: переменная окружения `F3D_UI_PERF=<файл>` (файл должен отсутствовать; строки дописываются по ходу работы).
 Отладочный вывод выбора точки: `F3D_UI_DEBUG=1`.
+
+См. также [проверку и выпуск Faska](release.md).
 
 ## Что ещё не сделано
 

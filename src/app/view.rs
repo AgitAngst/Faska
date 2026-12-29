@@ -39,7 +39,7 @@ const INSPECT_HOME: usize = 40;
 const INSPECT_RESET: usize = 41;
 const COPY_PATH: usize = 42;
 pub(super) const FOCUS_COUNT: usize = COPY_PATH + 1;
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".", env!("F3D_UI_BUILD"));
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".", env!("FASKA_BUILD"));
 const CUBE_SIDE: f64 = 52.0;
 const CUBE_BOX: f32 = 96.0;
 
@@ -86,7 +86,7 @@ impl Viewer {
         .focus_handles(vec![self.h(1), self.h(2)])
         .on_change(cx, |_: &mut Viewer, lang, window, cx| {
             KitSettings::update(cx, |settings| settings.language = lang);
-            window.set_window_title(text::get(lang).title);
+            window.set_window_title(super::window_title(lang));
             cx.notify();
         });
         let themes = Segmented::new(
@@ -121,7 +121,7 @@ impl Viewer {
                     .justify_center()
                     .child(Icon::Cube.element(px(18.0), p.on_accent)),
             )
-            .child(Title::sized(p, "brand", "F3D UI", typography::CARD_TITLE.size))
+            .child(Title::sized(p, "brand", text::BRAND, typography::CARD_TITLE.size))
             .child(Mono::at(p, "version".into(), VERSION).color(p.weak))
             .child(div().w(px(12.0)))
             .child(

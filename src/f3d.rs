@@ -660,7 +660,7 @@ mod tests {
     #[ignore = "Requires a Windows desktop with WGL and F3D 3.5"]
     fn clay_hides_texture_and_reload_restores() {
         let _guard = f3d_lock();
-        let dir = std::env::temp_dir().join(format!("f3d-ui-inspect-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("faska-inspect-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let fixture = dir.join("текстура.glb");
         let data = textured_glb();
@@ -735,7 +735,7 @@ mod tests {
     #[ignore = "Requires a Windows desktop with WGL and F3D 3.5"]
     fn clay_on_load_keeps_external_obj_texture_and_ortho_scale() {
         let _guard = f3d_lock();
-        let dir = std::env::temp_dir().join(format!("f3d-ui-external-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("faska-external-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let fixture = dir.join("пластина.obj");
         let model = "mtllib plate.mtl\nv -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
