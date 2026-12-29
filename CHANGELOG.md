@@ -42,7 +42,7 @@ rendering by the installed libf3d 3.5.0 through its C API. Source files are only
 - No rendering while idle: in an 11-second idle interval the performance log recorded zero frames.
 - Measurements at 1280x720 (release, hidden window, AMD Radeon Graphics, swap interval 0):
   a 24-triangle GLB — first frame 27.4 ms, median repeated opening 21.7 ms, rotation p95
-  28.5–33.0 ms; a 3,920,000-triangle GLB — 226.0 ms, 177.0 ms, p95 30.2–43.5 ms.
+  28.5–33.0 ms; an 819,200-triangle GLB — 226.0 ms, 177.0 ms, p95 30.2–43.5 ms.
   Frame stamps are `SwapBuffers` returns on a hidden window, not on-screen presentation times.
 
 ### Known limitations

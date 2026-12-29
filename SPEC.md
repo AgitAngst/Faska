@@ -11,9 +11,10 @@ title: F3D UI — замысел и первый этап
 
 ## Первый этап — «Просмотр», целевая версия 0.1.0
 
-Изменение OpenSpec: [`add-model-viewer`](openspec/changes/add-model-viewer/proposal.md).
-Статус: реализовано и проверено на рабочем окне, замеры выполнены; архивация изменения — после
-решения владельца. Непроверенные случаи перечислены в [HANDOFF.md](HANDOFF.md).
+Изменение OpenSpec: [`add-model-viewer`](openspec/changes/archive/2026-12-29-add-model-viewer/proposal.md),
+архивировано, требования перенесены в [`openspec/specs/`](openspec/specs/model-viewing/spec.md).
+Статус: реализовано и проверено на рабочем окне, замеры выполнены.
+Непроверенные случаи перечислены в [HANDOFF.md](HANDOFF.md).
 
 1. Проверить на Windows x64 встраивание F3D в окно Anvil, ввод поверх сцены и выбор
    видимой точки при перекрытии деталей. Если проверка не прошла, пересмотреть
@@ -22,10 +23,10 @@ title: F3D UI — замысел и первый этап
 3. Проверить сценарии на реальных файлах, измерить время до первого кадра,
    плавность вращения и число перерисовок в покое.
 
-**Документы этапа:** [просмотр](openspec/changes/add-model-viewer/specs/model-viewing/spec.md),
-[камера](openspec/changes/add-model-viewer/specs/camera-navigation/spec.md),
-[архитектура и методика измерений](openspec/changes/add-model-viewer/design.md),
-[задачи](openspec/changes/add-model-viewer/tasks.md).
+**Документы этапа:** [просмотр](openspec/changes/archive/2026-12-29-add-model-viewer/specs/model-viewing/spec.md),
+[камера](openspec/changes/archive/2026-12-29-add-model-viewer/specs/camera-navigation/spec.md),
+[архитектура и методика измерений](openspec/changes/archive/2026-12-29-add-model-viewer/design.md),
+[задачи](openspec/changes/archive/2026-12-29-add-model-viewer/tasks.md).
 
 ## Дальнейшее развитие
 
