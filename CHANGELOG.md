@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.2
+
+Faska is now available under the [MIT License](https://github.com/AgitAngst/Faska/blob/v0.3.2/LICENSE).
+You can use, modify and redistribute Faska, including commercially, as long as you
+keep the copyright and permission notices in copies or substantial portions of the software.
+
+### Licensing and packaging
+
+- Added `LICENSE` to the repository and declared `MIT` in the Cargo package metadata.
+- Included the same `LICENSE` next to `faska.exe` in the Windows ZIP. The separate
+  notices for Rust and third-party dependencies remain in the archive.
+- The release check now rejects a missing license file or inconsistent license
+  metadata before building the archive.
+
+### Install or upgrade
+
+Verify `faska-0.3.2-windows-x64.zip` against `SHA256SUMS`, then extract the entire ZIP.
+The viewer controls, model readers and command-line options are unchanged. An existing
+[F3D 3.5.0 installation](https://github.com/f3d-app/f3d/releases/tag/v3.5.0) still works.
+
+### Verification
+
+- Passed formatting, Clippy for Windows and Linux, 28 unit tests and five rendering
+  tests on Windows with F3D 3.5.0.
+- Tested eight invalid license and manifest cases. Both the release check and the
+  preview command stopped before the build. Restoring the files cleared the errors.
+
 ## 0.3.1
 
 **Faska** is the new name of the Windows 3D model viewer previously called F3D UI.

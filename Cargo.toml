@@ -1,7 +1,8 @@
 [package]
 name = "faska"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
+license = "MIT"
 description = "A fast, read-only 3D model viewer for Windows with a pinned camera, folder thumbnails and material inspection."
 repository = "https://github.com/AgitAngst/Faska"
 publish = false

@@ -24,6 +24,19 @@ def release_info(tag):
     version = package["version"]
     if package["name"] != "faska" or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise SystemExit("Expected the faska package with version X.Y.Z")
+    if package.get("license") != "MIT":
+        raise SystemExit("Expected the MIT license in Cargo.toml")
+    license_path = ROOT / "LICENSE"
+    if not license_path.is_file():
+        raise SystemExit("Missing Faska LICENSE")
+    license_text = " ".join(license_path.read_text(encoding="utf-8").split())
+    if not (
+        license_text.startswith("MIT License Copyright (c) ")
+        and "Permission is hereby granted, free of charge" in license_text
+        and "copies or substantial portions of the Software." in license_text
+        and license_text.endswith("OTHER DEALINGS IN THE SOFTWARE.")
+    ):
+        raise SystemExit("Expected the complete MIT notice in LICENSE")
     if tag is not None and tag != f"v{version}":
         raise SystemExit(f"Tag must be v{version}")
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
@@ -104,6 +117,7 @@ def package_windows(version, notes, preview):
     files = {
         "faska.exe": binary,
         "README.md": (ROOT / "README.md").read_bytes(),
+        "LICENSE": (ROOT / "LICENSE").read_bytes(),
         "THIRD-PARTY-NOTICES.txt": notices(metadata, rust_docs).encode(),
         "Rust-COPYRIGHT-library.html": (rust_docs / "COPYRIGHT-library.html").read_bytes(),
     }
@@ -138,6 +152,6 @@ if __name__ == "__main__":
     parser.add_argument("--tag", help="Expected tag, e.g. v0.3.1")
     args = parser.parse_args()
     version, notes = release_info(args.tag)
-    print(f"Changelog verified for Faska v{version}")
+    print(f"MIT license and changelog verified for Faska v{version}")
     if not args.check:
         package_windows(version, notes, args.preview)

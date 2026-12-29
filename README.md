@@ -64,5 +64,12 @@ Run `cargo test --locked` for the unit tests. On a Windows desktop with F3D 3.5.
 and a working OpenGL driver, run `cargo test --locked --bin faska -- --ignored --test-threads=1`
 to exercise the renderer.
 
+## License
+
+Faska is available under the [MIT License](LICENSE). When redistributing Faska,
+keep the copyright and permission notices included in `LICENSE`. The Windows ZIP
+also includes `THIRD-PARTY-NOTICES.txt` and `Rust-COPYRIGHT-library.html` for
+components distributed under their own licenses.
+
 [Changelog](https://github.com/AgitAngst/Faska/blob/main/CHANGELOG.md) ·
 [User guide in Russian](https://github.com/AgitAngst/Faska/blob/main/docs/README.md)
