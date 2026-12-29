@@ -68,6 +68,15 @@ def notices(metadata, rust_docs):
             if path.is_file() and not path.is_symlink()
             and path.name.lower().startswith(("license", "licence", "notice", "copying", "copyright"))
         ]
+        # В архиве crates.io нет файла LICENSE. Оба исходных проекта дают
+        # одинаковый выбор лицензий, в поставку включаем вариант MIT.
+        # https://github.com/ufbx/ufbx-rust/blob/acacf90d12837e64d8a5aee605d770a35ac9ed95/LICENSE
+        # https://github.com/ufbx/ufbx/blob/v0.25.0/LICENSE
+        if (name, version, package["license"]) == ("ufbx", "0.11.8", "MIT OR Unlicense"):
+            template = (rust_docs / "licenses/MIT.txt").read_text(encoding="utf-8")
+            texts = [template.replace("<year> <copyright holders>", "2020 Samuli Raivio").strip()]
+            if "Copyright (c) 2020 Samuli Raivio" not in texts[0]:
+                raise SystemExit("Check the ufbx copyright notice")
         # В этих архивах crates.io лицензия указана только в метаданных.
         if not texts and package["license"] in ("MIT OR Apache-2.0", "MIT/Apache-2.0"):
             texts = [(rust_docs / "licenses/Apache-2.0.txt").read_text(encoding="utf-8").strip()]
@@ -102,9 +111,14 @@ def package_windows(version, notes, preview):
     # Пути к исходникам попадают в сообщения об ошибках даже в оптимизированном exe.
     paths = [(home, "/user"), (cargo, "/cargo"), (ROOT, "/faska")]
     flags = "\x1f".join(f"--remap-path-prefix={path}={alias}" for path, alias in paths)
+    # В assert из заголовков C (включая ufbx.h) MSVC подставляет __FILE__
+    # в UTF-16. Rust-флаги туда не попадают. MSVC берёт первое совпадение.
+    mappings = [f"/pathmap:{path}={alias}" for path, alias in sorted(paths, key=lambda p: -len(p[0].parts))]
+    cl = subprocess.list2cmdline(["/experimental:deterministic", *mappings])
+    build_env = {**os.environ, "CARGO_ENCODED_RUSTFLAGS": flags, "CL": f"{cl} {os.environ.get('CL', '')}".rstrip()}
     subprocess.run(
         ["cargo", "build", "--locked", "--release", "--bin", "faska", "-j", "4"],
-        cwd=ROOT, env={**os.environ, "CARGO_ENCODED_RUSTFLAGS": flags}, check=True,
+        cwd=ROOT, env=build_env, check=True,
     )
     metadata = json.loads(output("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
                                  "--filter-platform", HOST))

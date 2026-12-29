@@ -17,7 +17,7 @@ for the desktop interface. It leaves your models, textures and material files un
    `Get-FileHash .\faska-*-windows-x64.zip -Algorithm SHA256` with `SHA256SUMS`.
 3. Extract the ZIP, run `faska.exe` and press **Ctrl+O** to open a file.
 
-Faska can open GLB, glTF, OBJ, STL and PLY. Other formats depend on the readers in
+Faska can open GLB, glTF, OBJ, STL, PLY and FBX. Other formats depend on the readers in
 your F3D installation. Keep external buffers, textures and material files under
 the model's directory, preserving their relative paths.
 
@@ -37,10 +37,14 @@ $env:F3D_BIN_DIR = 'C:\Tools\F3D\bin'
   the pointer. Double-click a surface to make it the centre of rotation.
 - **Folder** — press **Ctrl+F** to search by file name or extension. Choose a
   thumbnail or press **Enter** in the search field to open the first match.
-  Faska generates previews for the first 256 supported files in a folder.
+  Faska builds previews for the whole folder, starting with visible files.
+  **Ctrl+D** toggles a favorite. **Ctrl+Shift+D** opens Favorites across folders.
 - **Inspect** — switch between the original materials and matte grey clay, show
   mesh edges or the floor grid, and adjust the light. Returning to the original
   materials rebuilds the displayed scene and keeps your camera position.
+  **Ctrl+I** opens Surface: press **N** for normals, **U** for a UV checker,
+  **L** for a flat UV layout, **A** for alpha, **O** for adjustable opacity
+  and **0** to return to the model. **V** and **Shift+V** switch UV sets.
 - **Compare** — open A, then press **Ctrl+Shift+O** to choose B from any folder.
   Press **S** for side by side, **W** for a draggable wipe, **A** or **B** for
   a full view of that side, and **X** to swap the files. Both sides share the
@@ -51,13 +55,45 @@ view, or **Backspace** to undo a camera move. **H** hides the panels, **Esc** br
 them back and **F1** shows the controls. The interface supports English and Russian,
 with light, dark and system themes.
 
+## Review a game asset
+
+1. **Check the motion.** Press **Space** to play or pause, **Shift+Space** to
+   rewind, **↑** or **↓** to step by one frame, or hold **Shift** to step by
+   key. Drag the timeline or press **Ctrl+J** to enter a time, choose clips,
+   adjust speed or play in reverse. Compare synchronizes clips by progress:
+   halfway through 1–3 s on A is 2 s, and halfway through 4–8 s on B is 6 s.
+2. **Check the source.** Press **Ctrl+G** for geometry, topology, transforms,
+   vertex attributes, UVs, materials, textures, levels of detail, skinning,
+   morph targets and animation channels. In Compare, the difference is B minus A.
+   A failed export can have a partial report while the last good model stays
+   on screen. Check the file name, version and source above the results.
+3. **Set limits.** Press **Ctrl+Shift+G** to set budgets for triangles, materials,
+   texture size and estimated memory, bones and influences per vertex. You can
+   also require explicit LODs and check UV coverage, overlap and mirroring.
+   A blank limit is off; zero is a limit. Saving rechecks both sides in memory.
+4. **Share the results.** In Findings, use **Ctrl+F** to filter and **Ctrl+C**
+   outside the search box to copy selected rows. **Ctrl+Shift+S** writes all
+   results and the profile to a new JSON file, omitting full source paths.
+
+Playback depends on the installed F3D reader. Click a timeline warning to
+identify an affected clip. F3D 3.5.0 can skip FBX morphs in the material view.
+To check the shape, open the file as A, select one clip and press **Ctrl+I**,
+then **N**. This view evaluates the pose directly from the FBX data.
+
+The source checks cover glTF 2 (GLB and JSON), OBJ/MTL, STL, PLY and FBX.
+Draco and meshopt geometry needs
+a complete uncompressed fallback for analysis. Skipped checks and estimates
+are marked in the report. See the [format matrix and report schema](https://github.com/AgitAngst/Faska/blob/main/docs/guide/audit.md)
+for details in Russian.
+
 ## Work with revisions
 
 - Enable **Tools → Auto-reload** to see a new export. **F5** reloads the selected
   side on demand. If an export is incomplete, you can keep inspecting the previous
-  version and retry. GLB, glTF, OBJ, STL and PLY use temporary copies (512 MiB per
+  version and retry. GLB, glTF, OBJ, STL, PLY and FBX use temporary copies (512 MiB per
   file, 1 GiB and 257 files per set, 64 MiB of JSON). Other readers may hold the
-  source file open and only the main file is watched.
+  source file open. For those formats, Faska watches only the main file and
+  the reader handles any external references directly.
 - **Ctrl+B** opens bookmarks. Save several named camera positions per model,
   search by name or path and restore a view after restarting. The list lives
   in `%LOCALAPPDATA%\Faska\bookmarks.json`.
@@ -67,6 +103,22 @@ with light, dark and system themes.
 - **Ctrl+S** saves the current viewport as a new PNG. **Ctrl+Shift+C** copies the
   image to the Windows clipboard. For a transparent background, enable it in
   **Tools → Snapshot**. Both commands exclude controls and measurement markers.
+
+## File Explorer and local data
+
+Press **Ctrl+Shift+E** to select the displayed source file in File Explorer.
+In Compare, first select the A or B label. To add **Open in Faska** to the
+context menu for one file, press **Ctrl+E** and choose **Enable command**.
+On Windows 11, look under **Show more options**. This is optional, applies to
+the current user and keeps the default app. Choose **Update command** after
+moving Faska and **Disable command** before deleting it.
+
+The same actions are available separately as `--install-explorer`,
+`--update-explorer` and `--remove-explorer`. Removal works without F3D.
+
+Faska stores `favorites.json`, `game-profile.json` and a 512 MiB `thumbs`
+cache alongside `bookmarks.json` in `%LOCALAPPDATA%\Faska`. **Folder → Cache**
+shows usage and lets you clear previews while preserving your lists and limits.
 
 ## Build from source
 

@@ -15,6 +15,9 @@ pub(super) enum Panel {
     Bookmarks,
     Measure,
     Capture,
+    Animation,
+    Review,
+    Explorer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +80,8 @@ pub(super) struct Tools {
     watch_session: u64,
     dirty: HashSet<u64>,
     missing: HashMap<u64, PathBuf>,
-    errors: Pair<Option<(LoadError, PathBuf, Pending)>>,
+    pub errors: Pair<Option<(LoadError, PathBuf, Pending)>>,
+    pub rejected: Pair<Option<faska::resources::Snapshot>>,
     pub measuring: bool,
     pub line: Option<Segment>,
     pub aim: Option<(i32, i32)>,
@@ -163,6 +167,7 @@ impl Tools {
             watch_session: 0,
             missing: HashMap::new(),
             errors: Pair::default(),
+            rejected: Pair::default(),
             dirty: HashSet::new(),
             measuring: false,
             line: None,
@@ -219,7 +224,7 @@ impl Viewer {
         self.scene_for(self.selected_side())
     }
 
-    fn versions(&self) -> Pair<Option<u64>> {
+    pub(super) fn versions(&self) -> Pair<Option<u64>> {
         Pair(self.scene.as_ref().map(|s| s.version), self.other.as_ref().map(|s| s.version))
     }
 
@@ -235,6 +240,7 @@ impl Viewer {
                 self.requested = Some(path);
             }
             self.reset_folder_selection();
+            self.scroll_strip_to_active();
         }
         cx.notify();
     }
@@ -266,8 +272,14 @@ impl Viewer {
         self.invalidate_navigation();
         let state = self.scene.as_ref().unwrap().state;
         std::mem::swap(&mut self.scene, &mut self.other);
+        self.motion.player.swap();
         self.scene.as_mut().unwrap().state = state;
         self.tools.errors.swap();
+        self.tools.rejected.swap();
+        self.game.swap();
+        if self.game.checking {
+            self.run_review();
+        }
         self.worker.send(Cmd::Swap);
         self.sync_comparison(cx);
     }
@@ -347,8 +359,10 @@ impl Viewer {
     pub(super) fn dismiss_error(&mut self, cx: &mut Context<Self>) {
         if let Some(side) = self.failure_side() {
             self.tools.errors[side] = None;
+            self.tools.rejected[side] = None;
         }
         self.update_load_status();
+        self.review_after_load();
         if let Some(path) = self.selected_scene().map(|s| s.path.clone()) {
             self.index_folder(&path, cx);
         }
@@ -364,7 +378,13 @@ impl Viewer {
         let old = self.versions();
         let (previous, prior_camera) = (self.scene_for(side).map(|s| s.version), self.scene.as_ref().map(|s| s.state));
         Pair(self.scene, self.other) = result.scenes;
+        self.accept_motion(result.motion);
+        if self.tools.panel == Some(Panel::Animation) && !self.has_motion() {
+            self.tools.panel = None;
+        }
+        self.transport.page = 0;
         self.appearance = result.appearance;
+        self.tools.rejected[side] = result.rejected;
         if let Some((error, path)) = result.error {
             if reload && let Some(version) = self.scene_for(side).map(|s| s.version) {
                 let new_path = self.tools.missing.get(&version) != Some(&path);
@@ -382,6 +402,7 @@ impl Viewer {
                 if !keep_pair {
                     self.history.clear();
                     self.tools.errors.1 = None;
+                    self.tools.rejected.1 = None;
                     self.comparison = Comparison::default();
                 } else {
                     if let Some(cam) = prior_camera
@@ -398,6 +419,9 @@ impl Viewer {
             }
         }
         let versions = self.versions();
+        if old.0 != versions.0 {
+            self.surface_loaded(cx);
+        }
         for s in Side::BOTH {
             if old[s] != versions[s] {
                 if let Some(id) = old[s] {
@@ -412,17 +436,12 @@ impl Viewer {
                     }
                 }
                 if let Some(current) = self.scene_for(s) {
-                    let (path, bytes, version, source) =
-                        (current.path.clone(), current.bytes, current.version, current.source.clone());
+                    let (path, bytes, version) = (current.path.clone(), current.bytes, current.version);
                     if let Some(entry) = self.folder_entries.iter_mut().find(|e| e.path == path) {
                         entry.bytes = bytes;
                     }
                     if reload {
-                        // Отдельная карта тоже может быть карточкой в этой папке.
-                        for resource in source.sources() {
-                            self.thumbs.remove(resource);
-                            self.thumb_failed.remove(resource);
-                        }
+                        // Карта может быть общей для нескольких моделей в списке.
                         self.queue_thumbnails();
                     }
                     self.watch_side(s);
@@ -434,6 +453,7 @@ impl Viewer {
             }
         }
         self.update_load_status();
+        self.review_after_load();
         self.sync_comparison(cx);
     }
 
@@ -563,12 +583,43 @@ impl Viewer {
         self.tools.pick_error = None;
     }
 
+    pub(super) fn accept_motion(&mut self, next: crate::worker::Motion) {
+        if (self.motion.player.phase != next.player.phase
+            || Side::BOTH
+                .iter()
+                .any(|&side| self.motion.player.tracks[side].selected != next.player.tracks[side].selected))
+            && (self.tools.line.is_some() || self.tools.pick.is_some())
+        {
+            self.clear_measurement();
+        }
+        self.motion = next;
+    }
+
+    pub(super) fn playback(&mut self, action: faska::animation::Action) {
+        use faska::animation::Action;
+        if self.closing || self.selecting || self.tools.pending() || self.tools.capturing {
+            return;
+        }
+        if matches!(action, Action::Play(true)) {
+            self.tools.measuring = false;
+            self.tools.aim = None;
+        }
+        let seek = matches!(action, Action::Phase(_) | Action::Seek(_)).then(|| {
+            self.seek = self.seek.wrapping_add(1);
+            self.seek
+        });
+        self.worker.send(Cmd::Playback { versions: self.versions(), seek, action });
+    }
+
     pub(super) fn toggle_measure(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.can_navigate() {
             return;
         }
         self.invalidate_navigation();
         self.tools.measuring = !self.tools.measuring;
+        if self.tools.measuring {
+            self.playback(faska::animation::Action::Play(false));
+        }
         self.tools.aim = self.tools.measuring.then(|| self.layout().aim(self.selected_side(), None, (0, 0)));
         self.tools.pick_error = None;
         if !self.tools.measuring && self.tools.line.is_some_and(|l| l.last.is_none()) {
@@ -631,6 +682,8 @@ impl Viewer {
             versions: self.versions(),
             layout: self.layout(),
             view: View { camera: self.scene.as_ref()?.state, appearance: self.appearance, background: self.last_bg? },
+            pose: (!self.motion.player.playing).then_some(self.motion.pose),
+            surface: self.surface.shown,
         })
     }
 
@@ -686,6 +739,9 @@ impl Viewer {
             return;
         }
         self.invalidate_navigation();
+        if next == Some(Panel::Measure) && self.surface.flat() {
+            self.leave_surface();
+        }
         if next != Some(Panel::Measure) {
             self.tools.measuring = false;
             self.tools.aim = None;
@@ -694,10 +750,23 @@ impl Viewer {
             }
         }
         self.only = false;
+        if self.tools.panel == Some(Panel::Review) && next != self.tools.panel && self.game.checking {
+            self.game.clear();
+        }
         self.tools.panel = next;
         self.tools.message = None;
         self.tools.explain = false;
         self.tools.scroll = ScrollHandle::default();
+        if next == Some(Panel::Animation) {
+            self.reset_transport(w, cx);
+        }
+        if next == Some(Panel::Review) {
+            self.open_review(w, cx);
+        }
+        if next == Some(Panel::Explorer) {
+            self.explorer.reveal = None;
+            self.explorer_action(None, cx);
+        }
         if next == Some(Panel::Bookmarks) {
             self.tools.action = BookAction::List;
             self.refresh_books(cx);
@@ -705,6 +774,9 @@ impl Viewer {
         let target = match next {
             Some(Panel::Bookmarks) => SEARCH,
             Some(Panel::Tools) => 56,
+            Some(Panel::Animation) => transport::TIME,
+            Some(Panel::Review) => game::TABS,
+            Some(Panel::Explorer) => explorer::REFRESH,
             _ => view::VIEWPORT,
         };
         w.focus(&self.focus[target], cx);
@@ -893,11 +965,45 @@ impl Viewer {
             return true;
         }
         let focused = w.focused(cx);
-        if [NAME, SEARCH].iter().any(|i| focused.as_ref() == Some(&self.focus[*i])) {
+        if self.tools.panel == Some(Panel::Review) && k.modifiers.control && !k.modifiers.alt {
+            match key {
+                "f" | "а" | "k" | "л" => {
+                    self.review_section(game::Section::Findings, w, cx);
+                    w.focus(&self.focus[game::QUERY], cx);
+                    return true;
+                }
+                "s" | "ы" if k.modifiers.shift => {
+                    self.export_review(cx);
+                    return true;
+                }
+                "c" | "с" if !k.modifiers.shift && !self.game_text_focused(w, cx) => {
+                    self.copy_review(w, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.tools.panel == Some(Panel::Animation)
+            && k.modifiers.control
+            && matches!(key, "f" | "а" | "k" | "л")
+            && self.motion.player.tracks[self.selected_side()].count > 6
+        {
+            w.focus(&self.focus[transport::FILTER], cx);
+            return true;
+        }
+        if self.game_text_focused(w, cx)
+            || [NAME, SEARCH, transport::TIME, transport::FPS, transport::FILTER]
+                .iter()
+                .any(|i| focused.as_ref() == Some(&self.focus[*i]))
+        {
             return false;
         }
         if key == "f5" && !self.tools.pending() {
-            self.reload(self.selected_side(), false, cx);
+            if self.tools.panel == Some(Panel::Review) && self.game.rejected && self.failure_side().is_some() {
+                self.retry_load(cx);
+            } else {
+                self.reload(self.selected_side(), false, cx);
+            }
             return true;
         }
         if !k.modifiers.control || k.modifiers.alt {
@@ -907,6 +1013,21 @@ impl Viewer {
             "o" | "щ" if k.modifiers.shift && self.mode == Mode::Compare => self.open_dialog_on(Side::B, cx),
             "b" | "и" => self.set_panel(Some(Panel::Bookmarks), w, cx),
             "m" | "ь" => self.set_panel(Some(Panel::Measure), w, cx),
+            "j" | "о" if self.has_motion() => self.set_panel(Some(Panel::Animation), w, cx),
+            "e" | "у" => {
+                if self.tools.panel != Some(Panel::Explorer) {
+                    self.set_panel(Some(Panel::Explorer), w, cx);
+                }
+                if k.modifiers.shift && self.tools.panel == Some(Panel::Explorer) {
+                    self.reveal_file(cx);
+                }
+            }
+            "g" | "п" => {
+                self.set_panel(Some(Panel::Review), w, cx);
+                if k.modifiers.shift && self.tools.panel == Some(Panel::Review) {
+                    self.review_section(game::Section::Profile, w, cx);
+                }
+            }
             "s" | "ы" => self.capture(true, cx),
             "t" | "е" => self.set_panel(self.tools.panel.is_none().then_some(Panel::Tools), w, cx),
             "c" | "с" if k.modifiers.shift => self.capture(false, cx),

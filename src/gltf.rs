@@ -81,6 +81,7 @@ struct BufferViewInfo {
 /// только из каталога модели (см. проверку локальности в `resolve_local`).
 pub struct GltfDocument {
     json: Value,
+    fallback: bool,
     source_path: PathBuf,
     base_dir: PathBuf,
     glb_bin: Option<Rc<[u8]>>,
@@ -88,6 +89,14 @@ pub struct GltfDocument {
 }
 
 impl GltfDocument {
+    /// В режиме проверки можно использовать сохранённые обычные данные.
+    /// Внешние и встроенные буферы при этом проходят те же проверки длины.
+    pub fn load_with_fallback(path: &Path) -> Result<Self, String> {
+        let mut doc = Self::load(path)?;
+        doc.fallback = true;
+        Ok(doc)
+    }
+
     /// Загружает и разбирает GLB (по сигнатуре) или JSON glTF по пути копии
     /// файла из снимка ресурсов. Сам документ не валидируется целиком:
     /// проверяются только используемые при расчёте связи.
@@ -112,6 +121,7 @@ impl GltfDocument {
         }
         Ok(GltfDocument {
             json,
+            fallback: false,
             source_path: path.to_path_buf(),
             base_dir: path
                 .parent()
@@ -284,6 +294,10 @@ impl GltfDocument {
     /// `byteStride`, нормализацию целых чисел и разреженные замены поверх
     /// нулевой базы. Метаданные `min`/`max` игнорируются.
     pub fn read_accessor(&self, index: usize) -> Result<Vec<f64>, String> {
+        self.read_accessor_until(index, &|| false)
+    }
+
+    pub(crate) fn read_accessor_until(&self, index: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<f64>, String> {
         let info = self.accessor_info(index)?;
         let total = info
             .count
@@ -323,6 +337,9 @@ impl GltfDocument {
             let comp_size = component_size_bytes(info.component_type).unwrap();
             allocate(&mut out)?;
             for i in 0..info.count {
+                if i % 8192 == 0 && cancelled() {
+                    return Err("чтение отменено".into());
+                }
                 let base = bv.byte_offset + info.byte_offset + i * stride;
                 for c in 0..info.components {
                     out[i * info.components + c] =
@@ -334,13 +351,17 @@ impl GltfDocument {
         }
 
         if info.sparse_count > 0 {
-            self.apply_sparse(index, &info, &mut out)?;
+            self.apply_sparse(index, &info, &mut out, cancelled)?;
         }
         Ok(out)
     }
 
     /// Декодирует скалярный целочисленный аксессор индексов в `u32`.
     pub fn read_indices(&self, index: usize) -> Result<Vec<u32>, String> {
+        self.read_indices_until(index, &|| false)
+    }
+
+    pub(crate) fn read_indices_until(&self, index: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<u32>, String> {
         let info = self.accessor_info(index)?;
         if info.components != 1 || info.type_name != "SCALAR" {
             return Err(format!("аксессор {index}: индексы обязаны быть SCALAR"));
@@ -354,7 +375,7 @@ impl GltfDocument {
         if info.normalized {
             return Err(format!("аксессор {index}: индексы не могут быть normalized"));
         }
-        let values = self.read_accessor(index)?;
+        let values = self.read_accessor_until(index, cancelled)?;
         let mut indices = Vec::with_capacity(values.len());
         for value in values {
             if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > u32::MAX as f64 {
@@ -547,7 +568,13 @@ impl GltfDocument {
         Ok(())
     }
 
-    fn apply_sparse(&self, accessor_index: usize, info: &AccessorInfo, out: &mut [f64]) -> Result<(), String> {
+    fn apply_sparse(
+        &self,
+        accessor_index: usize,
+        info: &AccessorInfo,
+        out: &mut [f64],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
         let accessors = self.array_at("accessors", accessor_index, "аксессор")?;
         let obj = accessors.as_object().ok_or_else(|| format!("аксессор {accessor_index} не является объектом"))?;
         let sparse = obj
@@ -606,6 +633,9 @@ impl GltfDocument {
         let comp_size = component_size_bytes(info.component_type).unwrap();
         let mut previous: Option<u64> = None;
         for s in 0..info.sparse_count {
+            if s % 8192 == 0 && cancelled() {
+                return Err("чтение отменено".into());
+            }
             let raw = read_unsigned(
                 &indices_data,
                 indices_bv.byte_offset + indices_offset + s * idx_comp_size,
@@ -628,16 +658,43 @@ impl GltfDocument {
         Ok(())
     }
 
+    /// Проверяет границы до копирования встроенной карты и до использования
+    /// альтернативы сжатого примитива. Сжатые байты не являются заменой.
+    pub(crate) fn view_range(&self, index: usize) -> Option<(usize, std::ops::Range<usize>)> {
+        let view = self.buffer_view_info(index).ok()?;
+        let end = view.byte_offset.checked_add(view.byte_length)?;
+        (view.byte_length != 0 && end <= self.buffer(view.buffer).ok()?.len())
+            .then_some((view.buffer, view.byte_offset..end))
+    }
+
+    pub(crate) fn draco_fallback(&self, accessor: usize, compressed: usize) -> bool {
+        let Ok(info) = self.accessor_info(accessor) else { return false };
+        if info.count == 0 {
+            return false;
+        }
+        let Some((packed, bytes)) = self.view_range(compressed) else {
+            return false;
+        };
+        let independent = |index| {
+            self.view_range(index).is_some_and(|(buf, r)| buf != packed || r.end <= bytes.start || r.start >= bytes.end)
+        };
+        if !info.buffer_view.map_or(info.sparse_count == info.count, independent) {
+            return false;
+        }
+        if info.sparse_count != 0 {
+            let sparse = &self.json["accessors"][accessor]["sparse"];
+            for key in ["indices", "values"] {
+                if !value_usize(&sparse[key]["bufferView"]).is_some_and(independent) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn buffer_view_info(&self, index: usize) -> Result<BufferViewInfo, String> {
         let value = self.array_at("bufferViews", index, "bufferView")?;
         let obj = value.as_object().ok_or_else(|| format!("bufferView {index} не является объектом"))?;
-        if obj
-            .get("extensions")
-            .and_then(Value::as_object)
-            .is_some_and(|ext| ext.contains_key("EXT_meshopt_compression"))
-        {
-            return Err(format!("bufferView {index}: сжатие meshopt не декодируется, габариты недоступны"));
-        }
         let buffer = required_usize(obj, "buffer", &format!("bufferView {index}"))?;
         let buffer_count = self.buffer_count()?;
         if buffer >= buffer_count {
@@ -646,6 +703,28 @@ impl GltfDocument {
         let byte_offset = optional_usize(obj, "byteOffset")?.unwrap_or(0);
         let byte_length = required_usize(obj, "byteLength", &format!("bufferView {index}"))?;
         let byte_stride = optional_usize(obj, "byteStride")?;
+        for name in ["EXT_meshopt_compression", "KHR_meshopt_compression"] {
+            if let Some(ext) = value.get("extensions").and_then(|e| e.get(name)) {
+                let plain = &self.json["buffers"][buffer];
+                let placeholder = plain["extensions"][name]["fallback"].as_bool() == Some(true);
+                let unpacked = ext["count"].as_u64().and_then(|n| n.checked_mul(ext["byteStride"].as_u64()?));
+                let overlaps = ext["buffer"].as_u64() == Some(buffer as u64) && {
+                    let start = ext["byteOffset"].as_u64().unwrap_or(0);
+                    let end = start.saturating_add(ext["byteLength"].as_u64().unwrap_or(u64::MAX));
+                    start < byte_offset.saturating_add(byte_length) as u64 && end > byte_offset as u64
+                };
+                if !self.fallback
+                    || placeholder
+                    || overlaps
+                    || unpacked != Some(byte_length as u64)
+                    || byte_length == 0
+                    || (plain.get("uri").is_none() && (buffer != 0 || self.glb_bin.is_none()))
+                    || byte_stride.is_some_and(|stride| ext["byteStride"].as_u64() != Some(stride as u64))
+                {
+                    return Err(format!("bufferView {index}: сжатие meshopt без доступной полной копии"));
+                }
+            }
+        }
         if let Some(stride) = byte_stride
             && !(4..=MAX_BYTE_STRIDE).contains(&stride)
         {
@@ -1247,6 +1326,32 @@ mod tests {
             indices.len() * 2,
             positions * 12 + indices.len() * 2,
         )
+    }
+
+    #[test]
+    fn meshopt_only_uses_a_complete_uncompressed_copy() {
+        let dir = test_dir("meshopt");
+        let path = dir.join("rail.glb");
+        let mut doc: Value = serde_json::from_str(&indexed_box_json(1, &[0])).unwrap();
+        let bin = f32_bytes(&[1., 2., 3., 0., 0.]);
+        doc["bufferViews"][0]["extensions"] = serde_json::json!({
+            "EXT_meshopt_compression":{"buffer":0,"byteOffset":14,"byteLength":6,"count":1,"byteStride":12}
+        });
+        doc["buffers"][0]["byteLength"] = 20.into();
+        write(&path, &glb(&doc.to_string(), &bin));
+        let read = || GltfDocument::load_with_fallback(&path).unwrap().read_accessor(0);
+        assert!(GltfDocument::load(&path).unwrap().read_accessor(0).is_err());
+        assert_eq!(read().unwrap(), vec![1., 2., 3.]);
+        doc["bufferViews"][0]["extensions"]["EXT_meshopt_compression"]["byteOffset"] = 8.into();
+        write(&path, &glb(&doc.to_string(), &bin));
+        assert!(read().is_err());
+        doc["bufferViews"][0]["extensions"]["EXT_meshopt_compression"]["byteOffset"] = 14.into();
+        doc["buffers"][0]["extensions"] = serde_json::json!({"EXT_meshopt_compression":{"fallback":true}});
+        write(&path, &glb(&doc.to_string(), &bin));
+        assert!(read().is_err());
+        doc["buffers"][0]["extensions"] = Value::Null;
+        write(&path, &glb(&doc.to_string(), &bin[..8]));
+        assert!(read().is_err());
     }
 
     #[test]

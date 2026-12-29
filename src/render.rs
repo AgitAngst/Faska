@@ -9,6 +9,9 @@ use faska::compare::{Display, Layout, Pair, Pane, Segment, Side};
 use std::cell::Cell;
 use std::path::Path;
 
+mod diagnostic;
+pub use diagnostic::Raster;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View {
     pub camera: CamState,
@@ -216,6 +219,20 @@ impl Composition<'_, '_> {
         (unsafe { glGetError() } == 0).then_some(())
     }
 
+    pub fn draw_guides(&self, window: &GlWindow, guides: Guides) -> Option<()> {
+        if guides.line.is_some() || guides.aim.is_some() {
+            if !window.activate() {
+                return None;
+            }
+            begin(self.layout);
+            self.overlay(guides);
+            if unsafe { glGetError() } != 0 {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     fn overlay(&self, guides: Guides) {
         let layout = self.layout;
         let h = layout.height;
@@ -261,7 +278,7 @@ impl Composition<'_, '_> {
     }
 }
 
-fn copy_pixels(dest: &mut Frame, pane: Pane, image: &Frame) {
+pub(crate) fn copy_pixels(dest: &mut Frame, pane: Pane, image: &Frame) {
     let stride = dest.size.0 as usize * 4;
     let channels = image.channels;
     let start = (pane.left - pane.origin) as usize * channels;

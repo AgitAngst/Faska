@@ -16,7 +16,7 @@ unsafe extern "system" {
 
 #[link(name = "opengl32")]
 unsafe extern "system" {
-    fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, bytes: *mut u8);
+    fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, bytes: *mut c_void);
 }
 
 fn memory_mib() -> f64 {
@@ -30,7 +30,7 @@ fn memory_mib() -> f64 {
 
 fn sample(x: i32, y: i32) -> [u8; 4] {
     let mut rgba = [0; 4];
-    unsafe { glReadPixels(x, y, 1, 1, 0x1908, 0x1401, rgba.as_mut_ptr()) };
+    unsafe { glReadPixels(x, y, 1, 1, 0x1908, 0x1401, rgba.as_mut_ptr().cast()) };
     rgba
 }
 
@@ -148,8 +148,9 @@ fn comparison_contexts_thumbnails_and_capture() {
         "960x540 mean frame: one={one_ms:.2}ms wipe={two_ms:.2}ms private: one={one_mem:.1}MiB pair={two_mem:.1}MiB"
     );
     drop(guard);
-    let thumbs = ThumbService::spawn(tx);
+    let thumbs = ThumbService::spawn(tx, "test".into(), None);
     thumbs.queue(11, [0.; 3], vec![path("two.obj"), path("one.obj")]);
+    thumbs.show(11, vec![path("two.obj"), path("one.obj")]);
     let guard = f3d_lock();
     window.test_input();
     for display in [Display::Wipe, Display::Beside, Display::Full(Side::B), Display::Full(Side::A)] {
@@ -195,15 +196,24 @@ fn comparison_contexts_thumbnails_and_capture() {
     }
     drop(guard);
     let mut input = false;
-    let mut count = 0;
-    for _ in 0..3 {
+    let mut pending = std::collections::HashSet::from([path("one.obj"), path("two.obj")]);
+    let mut complete = false;
+    // После последней видимой карточки поток отправляет итог по поколению.
+    // Проверяем его до остановки, чтобы отличить оставшееся событие от утечки отправителя.
+    while !input || !complete {
         match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             Evt::Input(InputEvent::DoubleClick { x: 12, y: 10 }) => input = true,
-            Evt::Thumbnail { generation: 11, raw: Some(_), .. } => count += 1,
+            Evt::Thumbnail { generation: 11, path, raw: Some(_) } => assert!(pending.remove(&path)),
+            Evt::Thumbnails(progress) => {
+                assert_eq!((progress.generation, progress.total), (11, 2));
+                if pending.is_empty() {
+                    assert_eq!((progress.done, progress.rendered, progress.hits), (2, 2, 0));
+                    complete = true;
+                }
+            }
             other => panic!("{other:?}"),
         }
     }
-    assert!(input && count == 2);
     thumbs.request_stop();
     drop(thumbs);
     let guard = f3d_lock();

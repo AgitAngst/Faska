@@ -4,6 +4,10 @@
 use super::*;
 use std::rc::Rc;
 
+mod diagnostic;
+mod playback;
+use diagnostic::Diagnostic;
+
 struct Model<'w> {
     layer: Layer<'w>,
     // Файлы живут до освобождения движка.
@@ -24,12 +28,15 @@ pub(super) struct Deck<'w> {
     pub comparison: Option<Comparison>,
     pub view: View,
     pub guides: Guides,
+    pub motion: Motion,
+    diagnostic: Option<Diagnostic<'w>>,
 }
 
 impl Drop for Deck<'_> {
     fn drop(&mut self) {
         let _guard = f3d_lock();
         self.models = Pair::default();
+        self.diagnostic = None;
         self.first = None;
     }
 }
@@ -54,6 +61,8 @@ impl<'w> Deck<'w> {
                 background: [0.1; 3],
             },
             guides: Guides::default(),
+            motion: Motion::default(),
+            diagnostic: None,
         })
     }
 
@@ -64,6 +73,8 @@ impl<'w> Deck<'w> {
     pub fn swap(&mut self) {
         if self.models.1.is_some() {
             self.models.swap();
+            self.motion.player.swap();
+            self.report_motion();
         }
     }
 
@@ -89,6 +100,8 @@ impl<'w> Deck<'w> {
             layout: self.layout(self.models.1.is_some()),
             view: self.view,
             versions: Pair(version(Side::A), version(Side::B)),
+            pose: (!self.motion.player.playing).then_some(self.motion.pose),
+            surface: self.surface(),
         }
     }
 
@@ -105,7 +118,7 @@ impl<'w> Deck<'w> {
             return Err(capture::Error::Changed);
         }
         let _guard = f3d_lock();
-        let result = self.composition().snapshot(alpha).ok_or(capture::Error::Capture);
+        let result = self.snapshot(alpha).ok_or(capture::Error::Capture);
         if latest.current() == seq { result } else { Err(capture::Error::Changed) }
     }
 
@@ -114,7 +127,7 @@ impl<'w> Deck<'w> {
         self.models.0.as_ref()?.layer.fit(pane, self.view)
     }
 
-    fn report(&self, req: &Request, error: Option<(LoadError, PathBuf)>) {
+    fn report(&self, req: &Request, error: Option<(LoadError, PathBuf)>, rejected: Option<Snapshot>) {
         let scene =
             |side: Side| self.models[side].as_ref().map(|m| Scene { state: self.view.camera, ..m.scene.clone() });
         let _ = self.tx.send(Evt::Result(Box::new(ResultView {
@@ -122,14 +135,18 @@ impl<'w> Deck<'w> {
             side: req.side,
             scenes: Pair(scene(Side::A), scene(Side::B)),
             appearance: self.view.appearance,
+            motion: self.motion.clone(),
             error,
+            rejected,
         })));
     }
 
-    fn candidate(&mut self, req: &Request, data: Option<Snapshot>) -> Result<(Models<'w>, View), LoadError> {
+    fn candidate(&mut self, req: &Request, data: Option<Snapshot>) -> Result<(Models<'w>, View, Motion), LoadError> {
         let mut next = self.models.clone();
+        let mut motion = self.motion.clone();
         if matches!(req.view, LoadView::Open { keep_pair: false, .. }) {
             next.1 = None;
+            motion.player.tracks.1 = Track::default();
         }
         if req.side == Side::B && next.0.is_none() {
             return Err(LoadError::Unavailable);
@@ -137,6 +154,16 @@ impl<'w> Deck<'w> {
         let mut view = View { appearance: req.appearance, ..self.view };
         let layout = self.layout(next.1.is_some() || req.side == Side::B);
         let restore = matches!(req.view, LoadView::RestoreMaterial(_));
+        if !restore {
+            motion.player.problem = None;
+            if matches!(req.view, LoadView::Open { .. }) {
+                motion.player.playing = false;
+                if next[req.side.other()].is_none() || motion.player.tracks[req.side.other()].range() <= 0. {
+                    motion.player.phase = 0.;
+                    motion.player.leader = req.side;
+                }
+            }
+        }
         for side in Side::BOTH {
             if side != req.side && !(restore && next[side].is_some()) {
                 continue;
@@ -168,6 +195,7 @@ impl<'w> Deck<'w> {
             let mut home = layer
                 .load(source.path(), version, req.appearance, layout.pane(side), ortho)
                 .ok_or(LoadError::Damaged)?;
+            self.prepare_track(&mut motion.player, side, &layer, &source, req.view)?;
             match req.view {
                 LoadView::Open { pin, .. } => view.camera = home.for_file(pin),
                 LoadView::RestoreMaterial(state) => {
@@ -187,7 +215,9 @@ impl<'w> Deck<'w> {
             let scene = Scene { version, path, bytes: source.bytes(), source, state: view.camera, home };
             next[side] = Some(Rc::new(Model { layer, scene }));
         }
-        Ok((next, view))
+        motion.player.choose_leader(self.comparison.is_some() && next.1.is_some());
+        motion.pose = motion.pose.wrapping_add(1);
+        Ok((next, view, motion))
     }
 
     pub fn commit(&mut self, item: Prepared, latest: &Latest, trace: &mut Trace) -> bool {
@@ -206,24 +236,43 @@ impl<'w> Deck<'w> {
             && old.scene.source.sources() == snapshot.sources()
         {
             trace.log("unchanged", seq, format_args!("side={side:?}"));
-            latest.publish(side, seq, || self.report(&req, None));
+            latest.publish(side, seq, || self.report(&req, None, None));
             return false;
         }
-        let result = data.and_then(|snapshot| self.candidate(&req, snapshot).map_err(|e| (e, req.path.clone())));
+        let rejected = match &data {
+            Ok(snapshot) => snapshot.clone(),
+            Err((_, _, snapshot)) => snapshot.clone(),
+        };
+        let result = data
+            .map_err(|(e, p, _)| (e, p))
+            .and_then(|snapshot| self.candidate(&req, snapshot).map_err(|e| (e, req.path.clone())));
         let error = match result {
             Err(error) => error,
-            Ok((mut next, view)) => {
+            Ok((mut next, view, motion)) => {
                 if !latest.is(side, seq) {
                     return false;
                 }
-                if self.compose(&next, view).draw(self.window, self.guides).is_some() {
+                let changed = self.motion.player.phase != motion.player.phase;
+                let other = side.other();
+                let resync = changed && next[other].is_some() && !restored;
+                let mut guides = self.guides;
+                if changed {
+                    guides.line = None;
+                }
+                if (!resync || Self::pose(&next, &motion.player, other).is_some())
+                    && self.compose(&next, view).draw(self.window, guides).is_some()
+                {
+                    let mut previous_diagnostic = None;
                     let success = latest.publish(side, seq, || {
                         if !self.window.present() {
                             return false;
                         }
                         std::mem::swap(&mut self.models, &mut next);
                         self.view = view;
-                        self.report(&req, None);
+                        self.motion = motion;
+                        self.guides = guides;
+                        previous_diagnostic = self.diagnostic.take();
+                        self.report(&req, None, None);
                         true
                     });
                     match success {
@@ -236,15 +285,23 @@ impl<'w> Deck<'w> {
                             );
                             return true;
                         }
-                        None => return false,
+                        None => {
+                            if resync {
+                                Self::pose(&self.models, &self.motion.player, other);
+                            }
+                            return false;
+                        }
                         Some(false) => {}
                     }
+                }
+                if resync {
+                    Self::pose(&self.models, &self.motion.player, other);
                 }
                 (LoadError::Render, req.path.clone())
             }
         };
         trace.log("failed", seq, format_args!("error={:?} side={side:?} retained={}", error.0, self.has_model()));
-        latest.publish(side, seq, || self.report(&req, Some(error)));
+        latest.publish(side, seq, || self.report(&req, Some(error), rejected));
         false
     }
 }

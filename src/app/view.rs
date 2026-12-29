@@ -1,12 +1,17 @@
 //! Окно Anvil. Интерактивные элементы вынесены за границы нативной поверхности.
 
 use super::{
-    InspectKind, LoadState, Mode, Viewer,
+    InspectKind, LoadState, Mode, Viewer, explorer,
     text::{self, Text},
     tools::{self, BookAction, Panel},
 };
 use faska::compare::{Display, Side};
+mod caption;
+mod library;
 mod panels;
+mod review;
+mod surface;
+mod timeline;
 use crate::camera::{self, CamState};
 use crate::cube::{CubeFace, hit_face, visible_faces};
 use crate::inspect::{Appearance, model_rows};
@@ -20,9 +25,10 @@ use anvil_gpui::gpui::{
 };
 use anvil_gpui::palette::ensure_contrast;
 use anvil_gpui::{
-    Button, Dialog, Icon, IconButton, Kind, KitSettings, Lang, Mono, Note, Palette, RasterIcon, Segmented,
-    SegmentedOption, Slider, Spinner, Switch, TabOption, Tabs, ThemeChoice, Title, Toggle, sizes, typography,
+    Button, Dialog, Icon, IconButton, Kind, KitSettings, Lang, Palette, RasterIcon, Segmented, SegmentedOption, Slider,
+    Spinner, Switch, TabOption, Tabs, ThemeChoice, Title, Toggle, sizes, typography,
 };
+use caption::{mono, note};
 use std::path::Path;
 
 pub(super) const VIEWPORT: usize = 0;
@@ -41,7 +47,7 @@ const INFO_LIGHT: usize = 39;
 const INSPECT_HOME: usize = 40;
 const INSPECT_RESET: usize = 41;
 const COPY_PATH: usize = 42;
-pub(super) const FOCUS_COUNT: usize = tools::BOOK_FIRST + tools::PAGE;
+pub(super) const FOCUS_COUNT: usize = explorer::REMOVE + 1;
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".", env!("FASKA_BUILD"));
 const CUBE_SIDE: f64 = 52.0;
 const CUBE_BOX: f32 = 96.0;
@@ -125,7 +131,7 @@ impl Viewer {
                     .child(Icon::Cube.element(px(18.0), p.on_accent)),
             )
             .child(Title::sized(p, "brand", text::BRAND, typography::CARD_TITLE.size))
-            .child(Mono::at(p, "version".into(), VERSION).color(p.weak))
+            .child(mono(p, "version", VERSION).color(p.weak))
             .child(div().w(px(12.0)))
             .child(
                 Tabs::new(
@@ -186,9 +192,9 @@ impl Viewer {
                 Title::sized_at(p, "model-name".into(), file_name(&scene.path), typography::BODY.size).truncate(true),
             ));
             if let Some(idx) = self.siblings.iter().position(|item| *item == scene.path) {
-                title = title.child(div().flex_none().child(Note::at(
+                title = title.child(div().flex_none().child(note(
                     p,
-                    "file-position".into(),
+                    "file-position",
                     format!("{} {} {}", idx + 1, t.of, self.siblings.len()),
                 )));
             }
@@ -198,7 +204,7 @@ impl Viewer {
                 .flex_1()
                 .min_w(px(0.0))
                 .child(Spinner::new(p, "opening", t.loading))
-                .child(Note::new(p, "loading", t.loading));
+                .child(note(p, "loading", t.loading));
             if let Some(path) = &self.requested {
                 title = title.child(div().min_w(px(0.0)).overflow_hidden().child(
                     Title::sized_at(p, "requested-name".into(), file_name(path), typography::BODY.size).truncate(true),
@@ -297,11 +303,16 @@ impl Viewer {
 
     fn status(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> Div {
         let mut details = div().min_w(px(0.0)).flex_1().overflow_hidden();
-        if let Some(scene) = self.selected_scene() {
+        if self.showing_favorites()
+            && let Some(entry) = self.matched(self.folder_sel)
+        {
+            details =
+                details.child(mono(p, "favorite-path", entry.path.display().to_string()).color(p.weak).truncate(true));
+        } else if let Some(scene) = self.selected_scene() {
             let label = format!("{}  ·  {}", scene.path.display(), human_size(scene.bytes, lang == Lang::En));
-            details = details.child(Mono::at(p, "file-details".into(), label).color(p.weak).truncate(true));
+            details = details.child(mono(p, "file-details", label).color(p.weak).truncate(true));
         } else {
-            details = details.child(Note::new(p, "read-only", t.read_only));
+            details = details.child(note(p, "read-only", t.read_only));
         }
         let mut bar = row()
             .h(px(sizes::STATUS_BAR_H))
@@ -311,22 +322,28 @@ impl Viewer {
             .bg(p.surface)
             .border_t_1()
             .border_color(p.border)
+            .when(self.mode != Mode::Folder, |bar| bar.child(self.favorite_toggle(p, t, cx)).child(separator(p)))
             .child(details);
         if self.mode == Mode::Folder {
-            bar = bar.child(Note::new(p, "folder-hints", t.folder_keys_hint));
+            let progress = self.library.progress;
+            if progress.done < progress.total {
+                bar = bar.child(
+                    mono(p, "thumb-progress", format!("{}: {} / {}", t.thumbnails, progress.done, progress.total))
+                        .color(p.text),
+                );
+            }
+            bar = bar.child(note(p, "folder-hints", t.folder_keys_hint));
         } else if self.tools.panel != Some(Panel::Capture)
             && let Some(tools::Message::Capture(result)) = self.tools.message
         {
-            bar = bar.child(Note::new(p, "capture-status", panels::capture_message(t, result)));
+            bar = bar.child(note(p, "capture-status", panels::capture_message(t, result)));
         } else if let Some(length) = self.tools.line.and_then(|line| line.length()) {
-            bar = bar.child(Mono::at(p, "distance-status".into(), panels::distance(t, length, lang)).color(p.text));
+            bar = bar.child(mono(p, "distance-status", panels::distance(t, length, lang)).color(p.text));
         } else if self.scene.is_some() {
-            bar = bar.child(Note::new(p, "mouse-hints", t.mouse_hint));
+            bar = bar.child(note(p, "mouse-hints", t.mouse_hint));
         }
         if !self.version.is_empty() {
-            bar = bar
-                .child(separator(p))
-                .child(Mono::at(p, "runtime".into(), format!("F3D {}", self.version)).color(p.weak));
+            bar = bar.child(separator(p)).child(mono(p, "runtime", format!("F3D {}", self.version)).color(p.weak));
         }
         bar.child(
             IconButton::new(p, "help", Icon::Keyboard, t.help)
@@ -351,9 +368,9 @@ impl Viewer {
         if self.only && self.load == LoadState::Loading {
             let name = self.requested.as_deref().map(file_name).unwrap_or_default();
             return Some(
-                base.child(Spinner::new(p, "opening-only", t.loading)).child(t.loading).child(
-                    div().min_w(px(0.0)).flex_1().child(Note::at(p, "loading-only".into(), name).truncate(true)),
-                ),
+                base.child(Spinner::new(p, "opening-only", t.loading))
+                    .child(t.loading)
+                    .child(div().min_w(px(0.0)).flex_1().child(note(p, "loading-only", name).truncate(true))),
             );
         }
         if let LoadState::Error(code) = self.load
@@ -431,7 +448,7 @@ impl Viewer {
         }
         body = body
             .child(Title::new(p, "empty-title", heading))
-            .child(div().max_w_full().child(Note::at(p, "empty-hint".into(), hint).truncate(!failure)));
+            .child(div().max_w_full().child(note(p, "empty-hint", hint).truncate(!failure)));
         if let Some(label) = button {
             body = body.child(
                 div().pt(px(6.0)).child(
@@ -618,7 +635,7 @@ impl Viewer {
             .bg(p.surface)
             .border_l_1()
             .border_color(p.border)
-            .child(Note::new(p, "orientation", t.orientation))
+            .child(note(p, "orientation", t.orientation))
             .child(self.cube(p, t, cam, cx));
         for (idx, id, label, key) in
             [(19, "front", t.front, "1"), (20, "right", t.right, "3"), (21, "top", t.top, "7"), (23, "iso", t.iso, "9")]
@@ -698,7 +715,7 @@ impl Viewer {
             group.child(row().child(div().flex_1().child(control)).child(info))
         };
         if self.inspect_info == Some(kind) {
-            group = group.child(Note::new(p, "inspect-explanation", explanation));
+            group = group.child(note(p, "inspect-explanation", explanation));
         }
         group
     }
@@ -716,7 +733,7 @@ impl Viewer {
             .border_color(p.border)
             .child(Title::sized(p, "model-info-title", t.model_info, typography::DIALOG_TITLE.size));
         let Some(scene) = &self.scene else {
-            return info.child(Note::new(p, "inspect-empty", t.inspect_empty));
+            return info.child(note(p, "inspect-empty", t.inspect_empty));
         };
         let [name, format, size, path] = model_rows(&scene.path, scene.bytes, en);
         // Длинная всплывающая подсказка ушла бы под нативную сцену.
@@ -728,8 +745,8 @@ impl Viewer {
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(Note::new(p, id, label))
-                .child(Mono::at(p, format!("{id}-value").into(), value).color(p.text))
+                .child(note(p, id, label))
+                .child(mono(p, format!("{id}-value"), value).color(p.text))
         };
         info.child(row().child(field("info-name", t.name_label, name)))
             .child(row().child(field("info-format", t.format_label, format)).child(field(
@@ -799,12 +816,17 @@ impl Viewer {
             .flex_col()
             .gap(px(sizes::GAP_Y))
             .overflow_y_scroll()
-            .track_scroll(&self.inspect_scroll)
-            .child(self.inspect_field(p, t, InspectKind::Appearance, material, cx))
-            .child(self.inspect_field(p, t, InspectKind::Edges, edges, cx))
-            .child(self.inspect_field(p, t, InspectKind::Grid, grid, cx))
-            .child(self.inspect_field(p, t, InspectKind::Light, light, cx))
-            .child(self.model_info(p, t, en, cx));
+            .track_scroll(&self.inspect_scroll);
+        let fields = if self.surface.tab {
+            fields.children(self.surface_fields(p, t, cx))
+        } else {
+            fields
+                .child(self.inspect_field(p, t, InspectKind::Appearance, material, cx))
+                .child(self.inspect_field(p, t, InspectKind::Edges, edges, cx))
+                .child(self.inspect_field(p, t, InspectKind::Grid, grid, cx))
+                .child(self.inspect_field(p, t, InspectKind::Light, light, cx))
+                .child(self.model_info(p, t, en, cx))
+        };
         // Обе команды остаются видимыми даже при раскрытом пояснении.
         let actions = div()
             .flex_none()
@@ -816,18 +838,34 @@ impl Viewer {
             .pt(px(sizes::GAP_Y))
             .child(
                 Button::secondary(p, "inspect-home", t.home_hint)
-                    .label(t.inspect_home)
+                    .label(if self.surface.flat() { t.flat_reset } else { t.inspect_home })
                     .focus(self.h(INSPECT_HOME))
                     .disabled(!ready)
-                    .on_click(cx, |this, _, cx| this.go_home(cx)),
+                    .on_click(cx, |this, _, cx| {
+                        if this.surface.flat() {
+                            this.request_surface(
+                                faska::surface::Settings { flat: Default::default(), ..this.surface.shown },
+                                cx,
+                            );
+                        } else {
+                            this.go_home(cx);
+                        }
+                    }),
             )
             .child(
                 Button::ghost(p, "inspect-reset", t.reset_inspect)
                     .focus(self.h(INSPECT_RESET))
-                    .disabled(!ready || appearance == Appearance::default())
+                    .disabled(
+                        !ready
+                            || (appearance == Appearance::default()
+                                && self.surface.desired == Default::default()
+                                && self.surface.problem.is_none()),
+                    )
                     .on_click(cx, |this, w, cx| {
                         w.focus(&this.focus[VIEWPORT], cx);
+                        this.leave_surface();
                         this.set_appearance(Appearance::default(), w, cx);
+                        cx.notify();
                     }),
             );
         div()
@@ -846,48 +884,20 @@ impl Viewer {
             .border_l_1()
             .border_color(p.border)
             .child(Title::sized(p, "inspect-title", t.inspect, typography::DIALOG_TITLE.size))
+            .child(
+                Segmented::new(
+                    p,
+                    "inspect-tabs",
+                    t.inspect,
+                    vec![SegmentedOption::new(false, t.material), SegmentedOption::new(true, t.surface)],
+                    self.surface.tab,
+                )
+                .focus_handles(vec![self.h(180), self.h(181)])
+                .full(true)
+                .on_change(cx, |v, tab, w, cx| v.surface_tab(tab, w, cx)),
+            )
             .child(fields)
             .child(actions)
-    }
-
-    fn folder_toolbar(&self, p: Palette, t: &Text, cx: &Context<Self>) -> impl IntoElement {
-        let mut folder_label = div().min_w(px(0.0)).flex_1().overflow_hidden();
-        match &self.folder {
-            Some(folder) => {
-                folder_label = folder_label.child(
-                    Mono::at(p, "folder-path".into(), folder.display().to_string()).color(p.weak).truncate(true),
-                );
-            }
-            None => {
-                folder_label = folder_label.child(Note::at(p, "folder-first".into(), t.folder_first).truncate(true));
-            }
-        }
-        let mut bar = row()
-            .id("folder-toolbar")
-            .role(Role::Toolbar)
-            .aria_label(t.folder)
-            .h(px(46.0))
-            .w_full()
-            .flex_none()
-            .px(px(sizes::BAR_PAD_X))
-            .bg(p.card)
-            .border_b_1()
-            .border_color(p.border)
-            .child(
-                Button::secondary(p, "open", t.open)
-                    .focus(self.h(6))
-                    .disabled(self.fatal.is_some())
-                    .on_click(cx, |this, _, cx| this.open_dialog(cx)),
-            )
-            .child(folder_label);
-        if !self.folder_entries.is_empty() {
-            bar = bar.child(Note::at(
-                p,
-                "folder-count".into(),
-                format!("{} {} {}", self.filtered_entries().len(), t.of, self.folder_entries.len()),
-            ));
-        }
-        bar.child(div().w(px(280.0)).flex_none().child(self.search.clone()))
     }
 
     fn folder_message(
@@ -913,7 +923,7 @@ impl Viewer {
         body = body
             .child(Icon::Folder.element(px(44.0), p.accent_text))
             .child(Title::new(p, "folder-message-title", heading))
-            .child(div().max_w_full().child(Note::at(p, "folder-message-hint".into(), hint).truncate(false)));
+            .child(div().max_w_full().child(note(p, "folder-message-hint", hint).truncate(false)));
         if open {
             body = body.child(
                 div().pt(px(6.0)).child(
@@ -941,7 +951,11 @@ impl Viewer {
     ) -> impl IntoElement {
         let (width, image_h) = if compact { (128.0, 56.0) } else { (176.0, 104.0) };
         let name = file_name(path);
-        let failed = self.thumb_failed.contains(path);
+        let saved = !compact && self.showing_favorites();
+        let missing = saved && self.library.unavailable.contains(path);
+        let failed = missing || self.thumb_failed.contains(path);
+        let parent = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        let item = if saved { format!("{name} · {parent}") } else { name.clone() };
         let mut area = div().w_full().h(px(image_h)).bg(p.raised).flex().items_center().justify_center();
         match self.thumbs.get(path) {
             Some(RasterIcon::Render(image)) => {
@@ -951,7 +965,7 @@ impl Viewer {
                 area = area.child(img(image.clone()).w_full().h(px(image_h)).object_fit(ObjectFit::Contain));
             }
             None => {
-                area = if self.thumb_failed.contains(path) {
+                area = if failed {
                     area.child(Icon::Warning.element(px(28.0), p.danger))
                 } else {
                     area.child(Icon::Image.element(px(28.0), p.weak))
@@ -975,10 +989,12 @@ impl Viewer {
                 p.border
             })
             .role(Role::Button)
-            .aria_label(if failed {
-                format!("{name} · {} · {}", human_size(bytes, en), t.thumb_failed)
+            .aria_label(if missing {
+                format!("{item} · {}", t.favorite_missing)
+            } else if failed {
+                format!("{item} · {} · {}", human_size(bytes, en), t.thumb_failed)
             } else {
-                format!("{name} · {}", human_size(bytes, en))
+                format!("{item} · {}", human_size(bytes, en))
             })
             .cursor_pointer()
             .hover(|style| style.bg(p.raised))
@@ -1001,10 +1017,23 @@ impl Viewer {
                 ),
             );
         if !compact {
-            let detail = human_size(bytes, en);
-            card = card.child(div().px(px(8.0)).pb(px(8.0)).child(
-                Mono::at(p, format!("card-size-{}", path.display()).into(), detail).color(p.weak).truncate(true),
-            ));
+            if saved {
+                // При общем длинном префиксе различается именно имя папки.
+                let folder = self.library.folders.get(path).cloned().unwrap_or(parent);
+                card = card.child(
+                    div()
+                        .px(px(8.))
+                        .overflow_hidden()
+                        .child(mono(p, format!("card-dir-{}", path.display()), folder).color(p.weak).truncate(true)),
+                );
+            }
+            let detail = if missing { t.favorite_missing.to_owned() } else { human_size(bytes, en) };
+            card = card.child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(8.0))
+                    .child(mono(p, format!("card-size-{}", path.display()), detail).color(p.weak).truncate(true)),
+            );
         } else {
             card = card.child(div().h(px(8.0)));
         }
@@ -1028,90 +1057,62 @@ impl Viewer {
         card
     }
 
-    fn folder_grid(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> impl IntoElement {
-        if self.folder.is_none() {
-            return self.folder_message(p, t, cx, t.folder, t.folder_first, true).into_any_element();
+    pub(super) fn scroll_help(&self, key: &str) -> bool {
+        let scroll = &self.help_scroll;
+        let mut offset = scroll.offset();
+        let last = -scroll.max_offset().y;
+        let line = px(sizes::CONTROL_H);
+        let page = (scroll.bounds().size.height - line).max(line);
+        offset.y = match key {
+            "up" => offset.y + line,
+            "down" => offset.y - line,
+            "pageup" => offset.y + page,
+            "pagedown" => offset.y - page,
+            "home" => px(0.),
+            "end" => last,
+            _ => return false,
         }
-        if self.folder_entries.is_empty() {
-            return self.folder_message(p, t, cx, t.folder_empty, t.folder_first, true).into_any_element();
-        }
-        let filtered = self.filtered_entries();
-        if filtered.is_empty() {
-            return self.folder_message(p, t, cx, t.nothing_found, t.adjust_search, false).into_any_element();
-        }
-        let active = self.active_path().map(|p| p.to_owned());
-        let sel = self.folder_sel.min(filtered.len() - 1);
-        let mut wrap = div().flex().flex_row().flex_wrap().items_start().gap(px(12.0)).p(px(16.0));
-        for (idx, entry) in filtered.iter().enumerate() {
-            wrap = wrap.child(self.card(
-                p,
-                t,
-                lang == Lang::En,
-                &entry.path,
-                entry.bytes,
-                active.as_deref() == Some(entry.path.as_path()),
-                idx == sel,
-                false,
-                cx,
-            ));
-        }
-        div()
-            .id("folder-scroll")
-            .role(Role::Region)
-            .aria_label(t.folder)
-            .track_focus(&self.focus[FOLDER])
-            .border_2()
-            .border_color(p.bg)
-            .focus_visible(move |style| style.border_color(p.accent_text))
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .overflow_y_scroll()
-            .child(wrap)
-            .into_any_element()
-    }
-
-    fn ribbon(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> Div {
-        let active = self.active_path().map(|p| p.to_owned());
-        let mut strip =
-            div().id("ribbon-scroll").flex().flex_row().gap(px(8.0)).flex_1().min_w(px(0.0)).overflow_x_scroll();
-        for entry in &self.folder_entries {
-            strip = strip.child(self.card(
-                p,
-                t,
-                lang == Lang::En,
-                &entry.path,
-                entry.bytes,
-                active.as_deref() == Some(entry.path.as_path()),
-                false,
-                true,
-                cx,
-            ));
-        }
-        div()
-            .flex_none()
-            .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .bg(p.surface)
-            .border_t_1()
-            .border_color(p.border)
-            .child(strip)
+        .max(last)
+        .min(px(0.));
+        scroll.set_offset(offset);
+        true
     }
 
     fn help_dialog(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> Dialog {
-        let mut rows = div().id("key-list").max_h(px(440.)).overflow_y_scroll().flex().flex_col().gap(px(4.0));
-        for (name, keys) in [
+        let mut rows = div()
+            .id("key-list")
+            .max_h(px(440.))
+            .overflow_y_scroll()
+            .track_scroll(&self.help_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+        for (index, (name, keys)) in [
+            (t.scroll_help, "↑ ↓ / PgUp, PgDn / Home, End"),
             (t.open, "Ctrl+O"),
             (t.browse, "← / →"),
             (t.search, "Ctrl+F"),
             (t.inspect_hint, t.inspect),
+            (t.surface, "Ctrl+I"),
+            (t.normal_keys, "0 / N"),
+            (t.layout_keys, "U / L"),
+            (t.alpha_keys, "A / O"),
+            (t.uv_keys, "V / Shift+V"),
+            (t.flat_keys, "← ↑ ↓ → / PgUp, PgDn / Home"),
             (t.compare_keys, "S / W / A, B / X"),
             (t.choose_other, "Ctrl+Shift+O"),
             (t.tool_keys, "Ctrl+T / Ctrl+B / Ctrl+M"),
+            (t.explorer_keys, "Ctrl+E / Ctrl+Shift+E"),
+            (t.play_keys, "Space / Shift+Space"),
+            (t.step_keys, "↑ ↓ / Shift+↑ ↓"),
+            (t.motion_keys, "Ctrl+J"),
+            (t.game_keys, "Ctrl+G / Ctrl+Shift+G"),
+            (t.report_keys, "Ctrl+Shift+S / Ctrl+C"),
             (t.reload, "F5"),
             (t.photo_keys, "Ctrl+S / Ctrl+Shift+C"),
             (t.folder_select, "↑↓←→ / Enter"),
+            (t.favorites_keys, "Ctrl+D / Ctrl+Shift+D"),
+            (t.refresh_list, "F5"),
             (t.pin, "P"),
             (t.orbit, t.drag),
             (t.pan, t.pan_gesture),
@@ -1124,25 +1125,35 @@ impl Viewer {
             (t.only, "H"),
             (t.controls, "F1"),
             (t.restore, "Esc"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             rows = rows.child(
-                row().flex_none().child(div().flex_1().text_color(p.text).child(name)).child(
-                    div()
-                        .rounded(px(sizes::RADIUS_SMALL))
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .bg(p.raised)
-                        .font(typography::MONO.font())
-                        .text_size(typography::MONO.size_px())
-                        .text_color(p.text)
-                        .child(keys),
-                ),
+                row()
+                    .id(("help-key", index))
+                    .role(Role::Label)
+                    .aria_value(format!("{name}: {keys}"))
+                    .flex_none()
+                    .child(div().flex_1().min_w(px(0.)).text_color(p.text).child(name))
+                    .child(
+                        div()
+                            .flex_none()
+                            .rounded(px(sizes::RADIUS_SMALL))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .bg(p.raised)
+                            .font(typography::MONO.font())
+                            .text_size(typography::MONO.size_px())
+                            .text_color(p.text)
+                            .child(keys),
+                    ),
             );
         }
         Dialog::new(p, lang, "controls", t.controls, 560.0)
             .state(self.help.clone())
             .focus_close(self.h(CLOSE_HELP))
-            .child(rows.child(div().pt(px(8.0)).child(Note::new(p, "key-hint", t.key_hint))))
+            .child(rows.child(div().flex_none().pt(px(8.0)).child(note(p, "key-hint", t.key_hint))))
             .on_close(cx, |this, w, cx| {
                 this.help.complete(w, cx);
                 this.update_visibility();
@@ -1162,13 +1173,30 @@ impl Render for Viewer {
             self.worker.send(Cmd::SetBackground(bg));
             self.last_bg = Some(bg);
         }
-        self.thumb_bg = bg;
+        if self.thumb_bg != bg {
+            self.thumb_bg = bg;
+            if !self.entries().is_empty() {
+                self.queue_thumbnails();
+            }
+        }
+        for icon in self.library.release.drain(..) {
+            if let RasterIcon::Render(data) = icon {
+                let _ = window.drop_image(data);
+            }
+        }
         let applied = (settings.language, p.bg, p.surface, p.text);
         if self.search_applied != Some(applied) {
+            self.transport.localize(p, t, cx);
+            self.game.localize(p, t, settings.language, cx);
             self.search_applied = Some(applied);
             self.search.update(cx, |input, cx| {
                 input.set_palette(p, cx);
-                input.set_localization(t.search, t.search_ph, cx);
+                input.set_localization(
+                    if self.library.favorites { t.favorites_search } else { t.search },
+                    t.search_ph,
+                    cx,
+                );
+                input.set_clear_name(t.clear_search, cx);
             });
             self.tools.name.update(cx, |input, cx| {
                 input.set_palette(p, cx);
@@ -1200,6 +1228,9 @@ impl Render for Viewer {
             root = root.child(self.header(p, t, settings, cx));
             if self.mode == Mode::Folder {
                 root = root.child(self.folder_toolbar(p, t, cx));
+                if self.library.cache_open {
+                    root = root.child(self.cache_panel(p, t, settings.language, cx));
+                }
             } else {
                 root = root.child(self.toolbar(p, t, cx));
                 if self.mode == Mode::Compare {
@@ -1215,15 +1246,19 @@ impl Render for Viewer {
                         .bg(p.surface)
                         .border_b_1()
                         .border_color(p.border)
-                        .child(Note::new(p, "explanation", t.explanation)),
+                        .child(note(p, "explanation", t.explanation)),
                 );
             }
         }
         if let Some(notice) = self.notice(p, t, cx) {
             root = root.child(notice);
+        } else if !self.only
+            && let Some(notice) = self.library_notice(p, t, cx)
+        {
+            root = root.child(notice);
         }
         if self.mode == Mode::Folder {
-            root = root.child(self.folder_grid(p, t, settings.language, cx));
+            root = root.child(self.folder_grid(p, t, settings.language, window, cx));
         } else {
             let mut content = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row().child(self.viewport(p, t, cx));
             if !self.only {
@@ -1236,8 +1271,13 @@ impl Render for Viewer {
                 }
             }
             root = root.child(content);
+            if !self.only && self.has_motion() {
+                root = root.child(self.timeline(p, t, settings.language, cx));
+            }
             if !self.only && self.ribbon && self.folder_entries.len() > 1 {
-                root = root.child(self.ribbon(p, t, settings.language, cx));
+                root = root.child(self.ribbon(p, t, settings.language, window, cx));
+            } else {
+                self.visible_cards(vec![], window);
             }
         }
         if !self.only {
@@ -1265,6 +1305,7 @@ mod tests {
                 (p.weak, p.card),
                 (p.weak, p.surface),
                 (p.text, p.surface),
+                (p.text, p.popup),
                 (p.text, p.raised),
                 (p.text, p.card),
                 (p.on_accent, p.accent),

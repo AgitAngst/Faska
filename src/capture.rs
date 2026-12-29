@@ -1,4 +1,4 @@
-//! Публикуем только готовый PNG. Для Windows заранее готовим оба представления,
+//! Публикуем только готовый PNG или JSON. Для Windows заранее готовим оба представления снимка,
 //! чтобы не занимать буфер во время кодирования или выделения памяти.
 
 use crate::f3d::Frame;
@@ -49,8 +49,19 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 fn write_new(target: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<(), Error> {
+    publish(target, "png", write)
+}
+
+pub fn write_json(mut path: PathBuf, bytes: &[u8]) -> Result<(), Error> {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        path.as_mut_os_string().push(".json");
+    }
+    publish(&path, "json", |f| f.write_all(bytes))
+}
+
+fn publish(target: &Path, extension: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<(), Error> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if !faska::resources::local_path(target) || !target.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+    if !faska::resources::local_path(target) || !target.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)) {
         return Err(Error::File);
     }
     let dir = target.parent().ok_or(Error::File)?;
@@ -190,6 +201,20 @@ fn clipboard(owner: isize, frame: &Frame, png: &[u8]) -> Result<(), Error> {
     if unsafe { CloseClipboard() } != 0 && ok { Ok(()) } else { Err(Error::Clipboard) }
 }
 
+pub fn copy_text(owner: isize, text: &str) -> Result<(), Error> {
+    const CF_UNICODETEXT: u32 = 13;
+    if owner == 0 || text.is_empty() || text.contains('\0') {
+        return Err(Error::Clipboard);
+    }
+    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let block = Block::new(&bytes)?;
+    if unsafe { OpenClipboard(owner as Handle) } == 0 {
+        return Err(Error::Clipboard);
+    }
+    let ok = unsafe { EmptyClipboard() } != 0 && block.submit(CF_UNICODETEXT);
+    if unsafe { CloseClipboard() } != 0 && ok { Ok(()) } else { Err(Error::Clipboard) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +245,14 @@ mod tests {
         write_new(&other, |f| f.write_all(b"test")).unwrap();
         assert_eq!(fs::read(other).unwrap(), b"test");
         assert_eq!(write_new(&dir.join("file.glb:stream.png"), |_| Ok(())), Err(Error::File));
+        let report = dir.join("Проверка 2.JSON");
+        fs::write(&report, b"old").unwrap();
+        assert_eq!(write_json(report.clone(), b"{}"), Err(Error::Exists));
+        assert_eq!(fs::read(report).unwrap(), b"old");
+        assert_eq!(write_json(dir.join("box.glb:data.json"), b"{}"), Err(Error::File));
+        write_json(dir.join("Проверка"), br#"{"version":1}"#).unwrap();
+        assert_eq!(fs::read(dir.join("Проверка.json")).unwrap(), br#"{"version":1}"#);
+        assert_eq!(copy_text(0, "example"), Err(Error::Clipboard));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -236,6 +269,8 @@ mod tests {
     /// между приложениями используем только одноразовую машину Windows в CI.
     #[test]
     fn paste_on_disposable_windows_runner() {
+        use faska::asset::{Finding, Status};
+        use faska::review::selected_text;
         use std::env::var;
         if var("GITHUB_ACTIONS").as_deref() != Ok("true") || var("FASKA_TEST_RUNNER").as_deref() != Ok("github-hosted")
         {
@@ -275,11 +310,23 @@ mod tests {
         assert_ne!(unsafe { OpenClipboard(null_mut()) }, 0);
         let write = || Target::Clipboard.write(owner, &frame, &png);
         let refused = std::thread::scope(|s| s.spawn(write).join().unwrap());
+        let text_refused = std::thread::scope(|s| s.spawn(|| copy_text(owner, "β")).join().unwrap());
         assert_ne!(unsafe { CloseClipboard() }, 0);
         assert_eq!(refused, Err(Error::Clipboard));
+        assert_eq!(text_refused, Err(Error::Clipboard));
         std::thread::scope(|s| s.spawn(write).join().unwrap()).unwrap();
-        let status = std::process::Command::new("python").args(["-B", "scripts/check_clipboard.py"]).status().unwrap();
+        let paste = |kind: &str| {
+            std::process::Command::new("python").args(["-B", "scripts/check_clipboard.py", kind]).status().unwrap()
+        };
+        let status = paste("image");
+        let rows = [
+            Finding::new(Status::Warning, "budget.triangles", "scene", "Превышен лимит.", "Over budget.")
+                .with_value(1001, "triangles"),
+            Finding::new(Status::Passed, "clip.range", "clip[1]", "Поза β", "Pose β").with_value("1.25", "s"),
+        ];
+        copy_text(owner, &selected_text(&rows, true)).unwrap();
+        let text = paste("report");
         unsafe { DestroyWindow(window) };
-        assert!(status.success());
+        assert!(status.success() && text.success());
     }
 }

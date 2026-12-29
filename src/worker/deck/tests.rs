@@ -3,6 +3,9 @@ use faska::compare::{Display, Segment};
 use std::fs;
 use std::path::Path;
 
+mod motion;
+mod surface;
+
 /// Простая пластина с изменяемой правой кромкой, без внешних файлов.
 fn plate(right: f32) -> Vec<u8> {
     let json = serde_json::json!({
@@ -52,7 +55,9 @@ fn pair_survives_stale_requests_replacement_and_bad_exports() {
     let prepare = |side: Side, path: &Path, seq, view| {
         gate.request(side, seq);
         Prepared {
-            data: resources::prepare(path).map(Some).map_err(|e| (io_error(e.kind), e.path)),
+            data: resources::prepare_for_view(path, || false)
+                .map(Some)
+                .map_err(|e| (io_error(e.kind), e.path, e.partial)),
             request: Request {
                 seq,
                 side,
@@ -122,7 +127,11 @@ fn pair_survives_stale_requests_replacement_and_bad_exports() {
     let bad = prepare(Side::B, &b, 4, reload);
     assert!(!commit(&mut deck, stale, &mut trace));
     assert!(!commit(&mut deck, bad, &mut trace));
-    assert_eq!(result(4).error, Some((LoadError::Damaged, b.clone())));
+    let failed = result(4);
+    assert_eq!(failed.error, Some((LoadError::Damaged, b.clone())));
+    assert_eq!(fs::read(failed.rejected.as_ref().unwrap().path()).unwrap(), b"glTF");
+    assert_eq!(failed.scenes.1.as_ref().unwrap().version, 2);
+    drop(failed);
     assert_eq!(deck.stamp(), initial);
     assert!(frame(&deck) == original);
     fs::write(&b, plate(0.25)).unwrap();

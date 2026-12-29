@@ -341,6 +341,8 @@ enum Cmd {
     Watch(u64, Vec<PathBuf>),
     Forget(u64),
     Retry(u64),
+    #[cfg(test)]
+    Barrier(mpsc::Sender<()>),
     Shutdown,
 }
 
@@ -394,6 +396,15 @@ impl Watcher {
             let _ = sender.send(cmd);
         }
     }
+
+    /// Дождаться обработки предыдущих команд: снятия исходных отпечатков
+    /// и подписки на каталог либо прекращения наблюдения.
+    #[cfg(test)]
+    fn sync(&self) {
+        let (tx, rx) = mpsc::channel();
+        self.send(Cmd::Barrier(tx));
+        rx.recv_timeout(Duration::from_secs(30)).expect("watcher command was not processed");
+    }
 }
 
 impl Default for Watcher {
@@ -434,6 +445,10 @@ fn run_loop(cmd_rx: mpsc::Receiver<Cmd>, out_tx: mpsc::Sender<u64>, stop: Arc<At
                 host.sync(&engine.wanted_dirs());
             }
             Ok(Cmd::Retry(token)) => engine.retry(token, now_ms(start)),
+            #[cfg(test)]
+            Ok(Cmd::Barrier(tx)) => {
+                let _ = tx.send(());
+            }
             Ok(Cmd::Shutdown) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1011,7 +1026,7 @@ mod tests {
 
         let watcher = Watcher::new();
         watcher.watch(7, vec![path.clone()]);
-        std::thread::sleep(Duration::from_millis(200));
+        watcher.sync();
         assert_eq!(watcher.try_recv(), None);
 
         // Замена другим содержимым того же размера с прежней датой.
@@ -1040,7 +1055,7 @@ mod tests {
 
         // После forget изменений больше не замечаем.
         watcher.forget(7);
-        std::thread::sleep(Duration::from_millis(100));
+        watcher.sync();
         fs::write(&path, b"dddd").unwrap();
         std::thread::sleep(Duration::from_millis(900));
         assert_eq!(watcher.try_recv(), None);

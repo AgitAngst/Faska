@@ -6,17 +6,19 @@
 use crate::f3d::{Api, Engine};
 use crate::wgl::GlWindow;
 use crate::worker::Evt;
-use std::path::PathBuf;
+mod queue;
+mod service;
+use faska::library::ThumbCache;
+pub use queue::Progress;
+use queue::Request;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 pub const THUMB_W: i32 = 320;
 pub const THUMB_H: i32 = 180;
-/// Сколько миниатюр строится для одной папки: остальные карточки остаются
-/// с заглушкой, но открываются как обычно.
-pub const MAX_THUMBS: usize = 256;
 
 #[derive(Debug)]
 pub struct ThumbJob {
@@ -26,7 +28,7 @@ pub struct ThumbJob {
 }
 
 pub struct ThumbService {
-    tx: Sender<ThumbJob>,
+    tx: Sender<Request>,
     latest: Arc<AtomicU64>,
     /// Поток выходит по этому флагу: иначе его отправитель событий не даст
     /// каналу интерфейса отключиться при закрытии окна.
@@ -34,7 +36,7 @@ pub struct ThumbService {
 }
 
 impl ThumbService {
-    pub fn spawn(events: Sender<Evt>) -> Self {
+    pub fn spawn(events: Sender<Evt>, runtime: String, cache: Option<ThumbCache>) -> Self {
         let (tx, rx) = channel();
         let latest = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -42,14 +44,18 @@ impl ThumbService {
         let halt = stop.clone();
         std::thread::Builder::new()
             .name("f3d-thumbs".into())
-            .spawn(move || thread_main(rx, events, gate, halt))
+            .spawn(move || service::run(rx, events, gate, halt, cache, runtime))
             .expect("thumbnail thread");
         Self { tx, latest, stop }
     }
 
     pub fn queue(&self, generation: u64, bg: [f64; 3], paths: Vec<PathBuf>) {
         self.latest.store(generation, Ordering::Release);
-        let _ = self.tx.send(ThumbJob { generation, bg, paths });
+        let _ = self.tx.send(Request::Start(ThumbJob { generation, bg, paths }));
+    }
+
+    pub fn show(&self, generation: u64, paths: Vec<PathBuf>) {
+        let _ = self.tx.send(Request::Show(generation, paths));
     }
 
     /// Запросить остановку потока (закрытие окна): отправитель событий
@@ -61,17 +67,6 @@ impl ThumbService {
     #[cfg(test)]
     fn is_current(&self, generation: u64) -> bool {
         self.latest.load(Ordering::Acquire) == generation
-    }
-}
-
-/// Из очереди заданий берём только последнее: промежуточные папки уже не нужны.
-fn drain_latest(rx: &Receiver<ThumbJob>, first: ThumbJob) -> ThumbJob {
-    let mut job = first;
-    loop {
-        match rx.try_recv() {
-            Ok(next) => job = next,
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return job,
-        }
     }
 }
 
@@ -87,95 +82,9 @@ fn render_one(engine: &Engine, bg: [f64; 3], path: &std::path::Path) -> Option<(
     engine.render_rgba(THUMB_W, THUMB_H)
 }
 
-fn thread_main(rx: Receiver<ThumbJob>, events: Sender<Evt>, latest: Arc<AtomicU64>, stop: Arc<AtomicBool>) {
-    let Ok(window) = GlWindow::new(0, THUMB_W, THUMB_H, None) else {
-        return;
-    };
-    let Ok(api) = Api::load() else {
-        return;
-    };
-    let engine = {
-        let _guard = crate::f3d::f3d_lock();
-        Engine::create_external_wgl(api).inspect(|engine| engine.set_light_intensity(1.25))
-    };
-    let Some(engine) = engine else {
-        return;
-    };
-    run(rx, events, latest, stop, &window, &engine);
-    let _guard = crate::f3d::f3d_lock();
-    drop(engine);
-}
-
-fn run(
-    rx: Receiver<ThumbJob>,
-    events: Sender<Evt>,
-    latest: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    window: &GlWindow,
-    engine: &Engine,
-) {
-    let mut job = loop {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(first) => break drain_latest(&rx, first),
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-    };
-    loop {
-        for path in &job.paths {
-            if stop.load(Ordering::Acquire) || latest.load(Ordering::Acquire) != job.generation {
-                break;
-            }
-            window.pump();
-            let source = faska::resources::prepare_until(path, || {
-                stop.load(Ordering::Acquire) || latest.load(Ordering::Acquire) != job.generation
-            });
-            if stop.load(Ordering::Acquire) || latest.load(Ordering::Acquire) != job.generation {
-                break;
-            }
-            let raw = source.ok().and_then(|source| {
-                let _guard = crate::f3d::f3d_lock();
-                let frame = render_one(engine, job.bg, source.path());
-                engine.clear_scene();
-                frame
-            });
-            if stop.load(Ordering::Acquire) || latest.load(Ordering::Acquire) != job.generation {
-                break;
-            }
-            if events.send(Evt::Thumbnail { generation: job.generation, path: path.clone(), raw }).is_err() {
-                return;
-            }
-        }
-        job = loop {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(next) => break drain_latest(&rx, next),
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn drain_keeps_only_latest_job() {
-        let (tx, rx) = channel();
-        for generation in 1..=3 {
-            tx.send(ThumbJob { generation, bg: [0.0; 3], paths: Vec::new() }).unwrap();
-        }
-        let first = rx.recv().unwrap();
-        let job = drain_latest(&rx, first);
-        assert_eq!(job.generation, 3);
-    }
 
     #[test]
     fn queue_marks_generation_current() {

@@ -1,6 +1,6 @@
 //! Подготовка read-only снимков моделей с локальными зависимостями.
 //!
-//! Для GLB/glTF, OBJ/MTL, STL, PLY и карт модель и её локальные ресурсы копируются
+//! Для GLB/glTF, OBJ/MTL, STL, PLY, FBX и карт модель и её локальные ресурсы копируются
 //! в частный временный каталог; [`Snapshot::path`] указывает на копию для F3D.
 //! Прочие форматы открываются напрямую по исходному пути (без копии).
 //! Исходники открываются только для чтения с совместным доступом Windows
@@ -25,11 +25,13 @@ pub struct PrepareError {
     pub path: PathBuf,
     pub kind: io::ErrorKind,
     message: String,
+    /// Только для разбора неудачной попытки. Передавать в F3D нельзя.
+    pub partial: Option<Snapshot>,
 }
 
 impl PrepareError {
     fn new(path: &Path, kind: io::ErrorKind, message: impl Into<String>) -> Self {
-        Self { path: path.to_path_buf(), kind, message: message.into() }
+        Self { path: path.to_path_buf(), kind, message: message.into(), partial: None }
     }
     fn from_io(path: &Path, e: &io::Error, message: impl Into<String>) -> Self {
         Self::new(path, e.kind(), message)
@@ -67,6 +69,13 @@ struct SnapshotInner {
     sources: Vec<PathBuf>,
     model_bytes: u64,
     fingerprint: u64,
+    clips: Vec<ClipInfo>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ClipInfo {
+    pub name: String,
+    pub limit: Option<crate::animation::ChannelLimit>,
 }
 
 impl Drop for SnapshotInner {
@@ -96,6 +105,10 @@ impl Snapshot {
     pub fn fingerprint(&self) -> u64 {
         self.inner.fingerprint
     }
+
+    pub fn clips(&self) -> &[ClipInfo] {
+        &self.inner.clips
+    }
 }
 
 /// Подготовить снимок по пути `path` (см. документацию модуля).
@@ -106,6 +119,16 @@ pub fn prepare(path: &Path) -> Result<Snapshot> {
 /// Проверка между блоками чтения останавливает устаревшее задание.
 /// Временная папка удаляется и при прерывании посреди записи.
 pub fn prepare_until(path: &Path, cancelled: impl Fn() -> bool) -> Result<Snapshot> {
+    prepare_impl(path, &cancelled, false)
+}
+
+/// При отказе подготовки для окна оставляем пригодные для проверки байты
+/// именно этой попытки. Фоновым миниатюрам и замерам такие копии не нужны.
+pub fn prepare_for_view(path: &Path, cancelled: impl Fn() -> bool) -> Result<Snapshot> {
+    prepare_impl(path, &cancelled, true)
+}
+
+fn prepare_impl(path: &Path, cancelled: &dyn Fn() -> bool, retain: bool) -> Result<Snapshot> {
     let model_abs = absolutize(path);
     let check = || {
         if cancelled() {
@@ -132,8 +155,8 @@ pub fn prepare_until(path: &Path, cancelled: impl Fn() -> bool) -> Result<Snapsh
         }
         // В ленту могут попасть сами карты. Даже их отдельный читатель F3D
         // должен получать копию, иначе он мешает замене карты экспортёром.
-        "glb" | "gltf" | "obj" | "stl" | "ply" | "png" | "jpg" | "jpeg" | "bmp" | "tga" | "hdr" | "webp" | "exr"
-        | "tiff" | "tif" => prepare_copy(&model_abs, &ext, &check),
+        "glb" | "gltf" | "obj" | "stl" | "ply" | "fbx" | "png" | "jpg" | "jpeg" | "bmp" | "tga" | "hdr" | "webp"
+        | "exr" | "tiff" | "tif" => prepare_copy(&model_abs, &ext, &check, retain),
         _ => prepare_direct(&model_abs, &check),
     }
 }
@@ -433,6 +456,7 @@ enum RefKind {
     Buffer,
     Image,
     Mtl,
+    FbxResource,
 }
 
 /// Неподдерживаемый формат: прямое открытие без копии. Отпечаток всё равно
@@ -474,12 +498,13 @@ fn prepare_direct(model_abs: &Path, check: &dyn Fn() -> Result<()>) -> Result<Sn
             sources: vec![model_abs.to_path_buf()],
             model_bytes: model_len,
             fingerprint: hasher.finish(),
+            clips: Vec::new(),
         }),
     })
 }
 
 /// Поддерживаемый формат: копия модели и локальных зависимостей в снимке.
-fn prepare_copy(model_abs: &Path, ext: &str, check: &dyn Fn() -> Result<()>) -> Result<Snapshot> {
+fn prepare_copy(model_abs: &Path, ext: &str, check: &dyn Fn() -> Result<()>, retain: bool) -> Result<Snapshot> {
     let root_abs = model_abs.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
     let root_canon = fs::canonicalize(&root_abs)
         .map_err(|e| PrepareError::from_io(model_abs, &e, "не удалось проверить каталог модели"))?;
@@ -495,11 +520,57 @@ fn prepare_copy(model_abs: &Path, ext: &str, check: &dyn Fn() -> Result<()>) -> 
 
     // Ссылки из описания модели (модель уже в снимке, парсим копию, чтобы
     // набор соответствовал скопированным байтам).
+    let mut clips = Vec::new();
+    let mut issue = None;
     let mut queue: Vec<RawRef> = match ext {
-        "glb" => parse_glb(&snap_model, model_abs, &root_abs, check)?,
-        "gltf" => parse_gltf(&snap_model, model_abs, &root_abs, check)?,
-        "obj" => wavefront_refs(&snap_model, model_abs, true, check)?,
-        _ => Vec::new(), // STL, PLY и растровые карты: внешних ссылок нет.
+        "glb" => parse_glb(&snap_model, model_abs, &root_abs, &mut clips, check),
+        "gltf" => parse_gltf(&snap_model, model_abs, &root_abs, &mut clips, check),
+        "obj" => wavefront_refs(&snap_model, model_abs, true, check),
+        "fbx" => crate::fbx::metadata(&snap_model, &|| check().is_err())
+            .map(|(external, names)| {
+                clips = names;
+                external
+                    .into_iter()
+                    .map(|text| RawRef { text, kind: RefKind::FbxResource, base_dir: root_abs.clone(), declared: None })
+                    .collect()
+            })
+            .map_err(|_| PrepareError::new(model_abs, io::ErrorKind::InvalidData, "не удалось прочитать связи FBX")),
+        _ => Ok(Vec::new()), // STL, PLY и растровые карты: внешних ссылок нет.
+    }
+    .or_else(|error| {
+        if !retain || error.kind == io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+        issue = Some(error);
+        check()?;
+        // Ошибка одной привязки не должна лишить отчёт других локальных
+        // буферов. Читаем JSON той же копии, с теми же границами путей.
+        let mut refs = Vec::new();
+        if matches!(ext, "glb" | "gltf")
+            && let Ok(doc) = crate::gltf::GltfDocument::load_with_fallback(&snap_model)
+        {
+            for (name, kind) in [("buffers", RefKind::Buffer), ("images", RefKind::Image)] {
+                for item in doc.json()[name].as_array().into_iter().flatten().take(4096) {
+                    if let Some(uri) = item["uri"].as_str()
+                        && !uri.starts_with("data:")
+                        && !uri.contains(['?', '#', '\\'])
+                        && uri.len() <= 32767
+                        && let Ok(text) = percent_decode(uri, model_abs)
+                    {
+                        refs.push(RawRef { text, kind, base_dir: root_abs.clone(), declared: None });
+                    }
+                }
+            }
+        }
+        Ok(refs)
+    })?;
+
+    let mut fail = |error: PrepareError| -> Result<()> {
+        if !retain || error.kind == io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+        issue.get_or_insert(error);
+        Ok(())
     };
 
     let mut sources: Vec<PathBuf> = vec![model_abs.to_path_buf()];
@@ -512,51 +583,76 @@ fn prepare_copy(model_abs: &Path, ext: &str, check: &dyn Fn() -> Result<()>) -> 
         check()?;
         let raw = &queue[idx];
         idx += 1;
-        let (source, rel) = resolve_ref(&root_abs, &root_canon, &raw.base_dir, &raw.text, model_abs)?;
+        let (source, rel) = match resolve_ref(&root_abs, &root_canon, &raw.base_dir, &raw.text, model_abs) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                fail(error)?;
+                continue;
+            }
+        };
         if let Some(&len) = seen.get(&rel) {
             if rel == file_name || raw.declared.is_some_and(|required| len < required) {
-                return Err(PrepareError::new(&source, io::ErrorKind::InvalidData, "некорректная повторная ссылка"));
+                fail(PrepareError::new(&source, io::ErrorKind::InvalidData, "некорректная повторная ссылка"))?;
             }
-            if raw.kind == RefKind::Image {
-                validate_image_file(&guard.path().join(&rel), &source)?;
+            if raw.kind == RefKind::Image
+                && let Err(error) = validate_image_file(&guard.path().join(&rel), &source)
+            {
+                fail(error)?;
             }
             continue;
         }
         if sources.len() >= MAX_SOURCES {
-            return Err(PrepareError::new(
-                &source,
-                io::ErrorKind::InvalidData,
-                "превышено предельное число файлов снимка",
-            ));
+            fail(PrepareError::new(&source, io::ErrorKind::InvalidData, "превышено предельное число файлов снимка"))?;
+            break;
         }
         let dest = guard.path().join(&rel);
-        let (len, hash) = copy_stable(&source, &dest, &root_canon, check)?;
+        if dest.exists() {
+            // В Windows два разных написания могут указывать на один файл.
+            // Не открываем существующий файл снимка с усечением.
+            let duplicate = fs::canonicalize(&source).ok();
+            if duplicate.is_none() || !sources.iter().skip(1).any(|p| fs::canonicalize(p).ok() == duplicate) {
+                fail(PrepareError::new(&source, io::ErrorKind::InvalidData, "совпадают имена файлов в снимке"))?;
+            }
+            continue;
+        }
+        let (len, hash) = match copy_stable(&source, &dest, &root_canon, check) {
+            Ok(info) => info,
+            Err(error) => {
+                let _ = fs::remove_file(&dest);
+                fail(error)?;
+                continue;
+            }
+        };
         seen.insert(rel.clone(), len);
         total = total.saturating_add(len);
         if total > MAX_TOTAL_BYTES {
-            return Err(PrepareError::new(
-                &source,
-                io::ErrorKind::InvalidData,
-                "превышен предельный суммарный объём снимка",
-            ));
+            let _ = fs::remove_file(&dest);
+            fail(PrepareError::new(&source, io::ErrorKind::InvalidData, "превышен предельный суммарный объём снимка"))?;
+            break;
         }
         // Целостность известного ресурса до подмены сцены: импортёр может
         // сообщить об успехе даже при пропущенной карте.
         match raw.kind {
+            RefKind::FbxResource => {}
             RefKind::Buffer => {
                 if raw.declared.is_some_and(|declared| len < declared) {
-                    return Err(PrepareError::new(
+                    fail(PrepareError::new(
                         &source,
                         io::ErrorKind::InvalidData,
                         "локальный буфер короче объявленной длины",
-                    ));
+                    ))?;
                 }
             }
-            RefKind::Image => validate_image_file(&dest, &source)?,
-            RefKind::Mtl => {
-                let mut maps = wavefront_refs(&dest, &source, false, check)?;
-                queue.append(&mut maps);
+            RefKind::Image => {
+                if let Err(error) = validate_image_file(&dest, &source) {
+                    fail(error)?;
+                }
             }
+            RefKind::Mtl => match wavefront_refs(&dest, &source, false, check) {
+                Ok(maps) if queue.len() + maps.len() <= 8192 => queue.extend(maps),
+                Ok(_) => fail(PrepareError::new(&source, io::ErrorKind::InvalidData, "слишком много карт"))?,
+                Err(error) => fail(error)?,
+            },
         }
         sources.push(source);
         entries.push((rel, len, hash));
@@ -585,15 +681,23 @@ fn prepare_copy(model_abs: &Path, ext: &str, check: &dyn Fn() -> Result<()>) -> 
         hasher.write_u64(*hash);
     }
 
-    Ok(Snapshot {
+    check()?;
+    let snapshot = Snapshot {
         inner: std::sync::Arc::new(SnapshotInner {
             owned_dir: Some(guard.into_path()),
             f3d_path: snap_model,
             sources,
             model_bytes: model_len,
             fingerprint: hasher.finish(),
+            clips,
         }),
-    })
+    };
+    if let Some(mut error) = issue {
+        error.partial = Some(snapshot);
+        Err(error)
+    } else {
+        Ok(snapshot)
+    }
 }
 
 fn rel_to_unix(rel: &Path) -> String {
@@ -627,7 +731,7 @@ fn resolve_ref(
     if has_scheme(text) {
         return Err(denied(model_abs, "внешняя ссылка на ресурс запрещена"));
     }
-    let base_rel: PathBuf = base_dir.strip_prefix(root_abs).unwrap_or(Path::new("")).to_path_buf();
+    let base_rel = base_dir.strip_prefix(root_abs).map_err(|_| denied(model_abs, "путь вне каталога модели"))?;
     let mut stack: Vec<String> = base_rel
         .components()
         .filter_map(|c| match c {
@@ -656,6 +760,24 @@ fn resolve_ref(
     }
     let rel: PathBuf = stack.iter().collect();
     let candidate = root_abs.join(&rel);
+    // Проверять каждый компонент до перехода по ссылке: даже запрос
+    // канонического пути к сетевой цели был бы обращением к сети.
+    let mut part = root_abs.to_path_buf();
+    for component in rel.iter() {
+        part.push(component);
+        let meta = fs::symlink_metadata(&part)
+            .map_err(|e| PrepareError::from_io(&candidate, &e, "не удалось проверить компонент пути"))?;
+        #[cfg(windows)]
+        let link = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let link = meta.is_symlink();
+        if link {
+            return Err(denied(model_abs, "ссылка на другой ресурс запрещена"));
+        }
+    }
     let canon = fs::canonicalize(&candidate).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             PrepareError::new(&candidate, io::ErrorKind::NotFound, "отсутствует локальная зависимость модели")
@@ -904,15 +1026,40 @@ fn gltf_refs(root: &serde_json::Value, model_abs: &Path, root_abs: &Path, bin: O
     Ok(refs)
 }
 
+fn clip_metadata(root: &serde_json::Value) -> Vec<ClipInfo> {
+    let Some(anims) = root.get("animations").and_then(|a| a.as_array()) else { return Vec::new() };
+    if anims.len() > 4096 {
+        return Vec::new();
+    }
+    anims
+        .iter()
+        .map(|clip| {
+            let name = clip["name"].as_str().unwrap_or_default();
+            let unsupported_channels = clip["channels"].as_array().is_none_or(|channels| {
+                channels.is_empty()
+                    || channels.iter().any(|ch| {
+                        !matches!(ch["target"]["path"].as_str(), Some("translation" | "rotation" | "scale" | "weights"))
+                    })
+            });
+            ClipInfo {
+                name: if name.len() > 1024 { String::new() } else { name.to_owned() },
+                limit: unsupported_channels.then_some(crate::animation::ChannelLimit::UnknownProperty),
+            }
+        })
+        .collect()
+}
+
 fn parse_gltf(
     snap_model: &Path,
     model_abs: &Path,
     root_abs: &Path,
+    clips: &mut Vec<ClipInfo>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<RawRef>> {
     let text = read_text_limited(snap_model, check).map_err(|e| PrepareError::new(model_abs, e.kind, e.message))?;
     let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| PrepareError::new(model_abs, io::ErrorKind::InvalidData, "неразборчивый JSON glTF"))?;
+    *clips = clip_metadata(&value);
     gltf_refs(&value, model_abs, root_abs, None)
 }
 
@@ -920,6 +1067,7 @@ fn parse_glb(
     snap_model: &Path,
     model_abs: &Path,
     root_abs: &Path,
+    clips: &mut Vec<ClipInfo>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<RawRef>> {
     let data = read_limited(snap_model, MAX_FILE_BYTES, check)?;
@@ -966,11 +1114,12 @@ fn parse_glb(
     let text = std::str::from_utf8(json_bytes).map_err(|_| bad("JSON GLB не в UTF-8"))?;
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|_| PrepareError::new(model_abs, io::ErrorKind::InvalidData, "неразборчивый JSON в GLB"))?;
+    *clips = clip_metadata(&value);
     gltf_refs(&value, model_abs, root_abs, bin)
 }
 
 /// Токены строки OBJ/MTL с учётом кавычек (имена с пробелами).
-fn split_tokens(line: &str) -> Vec<String> {
+pub(super) fn split_tokens(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -986,7 +1135,7 @@ fn split_tokens(line: &str) -> Vec<String> {
             }
             None => match c {
                 '#' if !in_token => break,
-                '"' | '\'' => {
+                '"' | '\'' if !in_token => {
                     quote = Some(c);
                     in_token = true;
                 }
@@ -1007,6 +1156,61 @@ fn split_tokens(line: &str) -> Vec<String> {
         tokens.push(cur);
     }
     tokens
+}
+
+pub(crate) fn local_dependency(root: &Path, base: &Path, text: &str) -> Option<PathBuf> {
+    resolve_ref(root, &fs::canonicalize(root).ok()?, base, text, root).ok().map(|v| v.0)
+}
+
+/// У MTL ключи идут до имени. У -s/-o бывает от одного до трёх
+/// чисел, в том числе отрицательных. Имя карты может быть без кавычек.
+pub(crate) fn map_options(tokens: &[String]) -> Option<(String, Option<crate::asset::UvTransform>, String)> {
+    use crate::asset::UvTransform;
+    let mut at = 1;
+    let mut transform = UvTransform { offset: [0.; 2], scale: [1.; 2], rotation: 0. };
+    let mut transformed = false;
+    let mut channel = String::new();
+    while let Some(option) = tokens.get(at).filter(|s| s.starts_with('-')) {
+        at += 1;
+        match option.as_str() {
+            "-s" | "-o" | "-t" => {
+                let mut count = 0;
+                for c in 0..3 {
+                    let Some(v) = tokens.get(at).and_then(|s| s.parse::<f64>().ok()) else {
+                        break;
+                    };
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    if c < 2 && option != "-t" {
+                        if option == "-s" {
+                            transform.scale[c] = v;
+                        } else {
+                            transform.offset[c] = v;
+                        }
+                        transformed = true;
+                    }
+                    at += 1;
+                    count += 1;
+                }
+                if count == 0 {
+                    return None;
+                }
+            }
+            "-imfchan" => {
+                channel = tokens.get(at)?.to_ascii_uppercase();
+                at += 1;
+            }
+            "-mm" => at += 2,
+            "-blendu" | "-blendv" | "-boost" | "-bm" | "-clamp" | "-texres" | "-type" | "-cc" | "-colorspace" => {
+                at += 1
+            }
+            "-halo" => {}
+            _ => return None,
+        }
+    }
+    let file = tokens.get(at..)?.join(" ");
+    (!file.is_empty() && file.len() <= 32767).then_some((file, transformed.then_some(transform), channel))
 }
 
 /// OBJ бывает больше лимита JSON. Построчно читаем только ссылки, пропуская
@@ -1048,13 +1252,13 @@ fn wavefront_refs(copy: &Path, source: &Path, obj: bool, check: &dyn Fn() -> Res
         if tokens.len() < 2 {
             return Err(bad());
         }
-        let first = if obj { 1 } else { tokens.len() - 1 };
-        for name in &tokens[first..] {
+        let names = if obj { tokens[1..].to_vec() } else { vec![map_options(&tokens).ok_or_else(bad)?.0] };
+        for name in names {
             if refs.len() >= 4096 {
                 return Err(bad());
             }
             refs.push(RawRef {
-                text: name.clone(),
+                text: name,
                 kind: if obj { RefKind::Mtl } else { RefKind::Image },
                 base_dir: base.to_owned(),
                 declared: None,
@@ -1313,7 +1517,7 @@ mod tests {
     #[test]
     fn other_format_direct_path() {
         let td = TestDir::new("direct");
-        let model = td.write("m.fbx", b"fake-fbx-bytes");
+        let model = td.write("m.vtk", b"fake-vtk-bytes");
         let snap = prepare(&model).unwrap();
         assert_eq!(snap.path(), model.as_path());
         assert_eq!(snap.sources().len(), 1);
@@ -1321,6 +1525,50 @@ mod tests {
         assert_eq!(snap.bytes(), 14);
         let again = prepare(&model).unwrap();
         assert_eq!(snap.fingerprint(), again.fingerprint());
+    }
+
+    #[test]
+    fn rejected_snapshot_is_bound_to_the_attempt_and_keeps_allowed_data() {
+        let td = TestDir::new("partial");
+        let mesh = td.write("blue.obj", b"mtllib materials.mtl\nv 1 2 3\nv 0 0 0\nv 2 3 1\nusemtl blue\nf 1 2 3\n");
+        td.write("materials.mtl", b"newmtl blue\nmap_Kd absent.png\nmap_d mask.png\n");
+        td.write("mask.png", &png_1x1());
+        assert!(prepare(&mesh).unwrap_err().partial.is_none());
+        let error = prepare_for_view(&mesh, || false).unwrap_err();
+        assert_eq!(error.kind, io::ErrorKind::NotFound);
+        let copy = error.partial.unwrap();
+        assert_eq!(copy.sources().len(), 3);
+        td.write("absent.png", &png_1x1());
+        let fixed = prepare_for_view(&mesh, || false).unwrap();
+        fs::remove_file(&mesh).unwrap();
+        let old = crate::meshes::read(copy.path(), &|| false).unwrap();
+        let next = crate::meshes::read(fixed.path(), &|| false).unwrap();
+        assert!(old.textures[0].missing && !old.textures[1].missing && !next.textures[0].missing);
+        assert_ne!(copy.fingerprint(), fixed.fingerprint());
+        assert!(prepare_for_view(&mesh, || false).unwrap_err().partial.is_none());
+        let path = copy.path().to_owned();
+        drop(copy);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn bad_buffer_view_and_forbidden_maps_keep_external_geometry_in_partial_snapshot() {
+        let td = TestDir::new("partial-gltf");
+        let path = td.write(
+            "a.gltf",
+            br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36,"uri":"v.bin"}],
+        "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteLength":20,"byteOffset":18446744073709551615}],
+        "accessors":[{"bufferView":0,"count":3,"type":"VEC3","componentType":5126}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],
+        "images":[{"uri":"//host/image.png"},{"uri":"../outside.png"},{"uri":"https://example.invalid/never"}],
+        "textures":[{"source":0},{"source":1},{"source":2}]}"#,
+        );
+        td.write("v.bin", &[0; 36]);
+        let rejected = prepare_for_view(&path, || false).unwrap_err().partial.unwrap();
+        assert_eq!(rejected.sources().len(), 2);
+        let model = crate::game_gltf::read(rejected.path(), &|| false).unwrap();
+        assert_eq!(model.meshes[0].primitives[0].positions.len(), 3);
+        assert!(model.textures.iter().all(|t| t.missing));
     }
 
     #[test]

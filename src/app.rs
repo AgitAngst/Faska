@@ -1,14 +1,19 @@
 //! Состояние окна и его режимов, команды и обработка результатов потока F3D.
 
+mod explorer;
+mod game;
+mod library;
+mod surface;
 mod text;
 mod tools;
+mod transport;
 mod view;
 
 use self::tools::Tools;
 use crate::camera::{CamState, Gesture, History, V3, standard_view};
 use crate::files;
 use crate::inspect::Appearance;
-use crate::thumbs::{MAX_THUMBS, ThumbService};
+use crate::thumbs::ThumbService;
 use crate::worker::{Cmd, Evt, InputEvent, LoadError, LoadView, MouseButton, Request, Scene, WorkerHandle};
 use anvil_gpui::a11y::tab_stop_handle;
 use anvil_gpui::gpui::prelude::*;
@@ -79,6 +84,7 @@ pub struct Viewer {
     folder_entries: Vec<files::Entry>,
     mode: Mode,
     appearance: Appearance,
+    surface: surface::Inspector,
     inspect_info: Option<InspectKind>,
     inspect_scroll: ScrollHandle,
     slider_state: SliderState,
@@ -87,7 +93,7 @@ pub struct Viewer {
     folder_sel: usize,
     thumbs: HashMap<PathBuf, RasterIcon>,
     thumb_failed: HashSet<PathBuf>,
-    thumb_pending: HashSet<PathBuf>,
+    library: library::Library,
     thumb_generation: u64,
     thumb_bg: [f64; 3],
     thumb_service: Option<ThumbService>,
@@ -100,6 +106,11 @@ pub struct Viewer {
     divider_slider: SliderState,
     dragging_divider: bool,
     tools: Tools,
+    explorer: explorer::Explorer,
+    game: game::Game,
+    motion: crate::worker::Motion,
+    transport: transport::Transport,
+    seek: u64,
     requested: Option<PathBuf>,
     load: LoadState,
     seq: u64,
@@ -113,6 +124,7 @@ pub struct Viewer {
     info: bool,
     selecting: bool,
     help: DialogState,
+    help_scroll: ScrollHandle,
     _key_guard: Subscription,
     focus: [FocusHandle; view::FOCUS_COUNT],
     last_bg: Option<[f64; 3]>,
@@ -139,14 +151,20 @@ impl Viewer {
         let search = cx.new(|_cx| {
             TextInput::search(palette0, text0.search, text0.search_ph, text0.clear_search, search_focus.clone())
                 .element_id(ElementId::from("folder-search"))
-                .shortcut(&["Ctrl", "K"])
+                .shortcut(&["Ctrl", "F"])
                 .on_change({
                     let weak = this_weak.clone();
-                    move |value, _window, cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            view.query = value.to_owned();
-                            view.reset_folder_selection();
-                            cx.notify();
+                    move |value, window, cx| {
+                        let weak = weak.clone();
+                        let query = value.to_owned();
+                        window.defer(cx, move |_, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                if view.query != query {
+                                    view.query = query;
+                                    view.reset_folder_selection();
+                                    cx.notify();
+                                }
+                            });
                         });
                     }
                 })
@@ -155,6 +173,7 @@ impl Viewer {
                     move |value, _window, cx| {
                         let _ = weak.update_in(cx, |view, window, cx| {
                             view.query = value.to_owned();
+                            view.reset_folder_selection();
                             view.open_first_filtered(window, cx);
                         });
                     }
@@ -171,6 +190,7 @@ impl Viewer {
             folder_entries: Vec::new(),
             mode: Mode::View,
             appearance: Appearance::default(),
+            surface: surface::Inspector::new(),
             inspect_info: None,
             inspect_scroll: ScrollHandle::default(),
             slider_state: SliderState::new(),
@@ -179,7 +199,7 @@ impl Viewer {
             folder_sel: 0,
             thumbs: HashMap::new(),
             thumb_failed: HashSet::new(),
-            thumb_pending: HashSet::new(),
+            library: library::Library::default(),
             thumb_generation: 0,
             thumb_bg: [0.93, 0.94, 0.96],
             thumb_service: None,
@@ -192,6 +212,11 @@ impl Viewer {
             divider_slider: SliderState::new(),
             dragging_divider: false,
             tools,
+            explorer: explorer::Explorer::default(),
+            game: game::Game::new(&focus, palette0, text0, cx),
+            motion: Default::default(),
+            transport: transport::Transport::new(&focus, palette0, text0, cx),
+            seek: 0,
             requested: None,
             load: LoadState::Ready,
             seq: 0,
@@ -206,6 +231,7 @@ impl Viewer {
             selecting: false,
             _key_guard: install_key_guard(help.clone(), cx),
             help,
+            help_scroll: ScrollHandle::default(),
             focus,
             last_bg: None,
             rect: Rc::new(Cell::new([0; 4])),
@@ -218,7 +244,12 @@ impl Viewer {
                     return false;
                 }
                 view.closing = true;
+                view.surface.cancel();
                 view.tools.watch = None;
+                view.tools.rejected = Pair::default();
+                if let Some(service) = &view.game.service {
+                    service.request_stop();
+                }
                 view.scene = None;
                 view.other = None;
                 // Поток миниатюр держит отправителя событий: без остановки
@@ -236,8 +267,10 @@ impl Viewer {
             .unwrap_or(true)
         });
         view.track_inspect_focus(window, cx);
+        view.track_surface_focus(window, cx);
         view.track_tools_focus(window, cx);
         window.focus(&view.focus[view::VIEWPORT], cx);
+        view.read_favorites(None, cx);
         spawn_events(inbox, cx);
         if let Some(path) = initial {
             view.request_load(path, cx);
@@ -286,17 +319,28 @@ impl Viewer {
         self.folder = Some(folder.clone());
         self.siblings.clear();
         self.folder_entries.clear();
+        self.library.directory_id += 1;
+        let id = self.library.directory_id;
+        self.library.reading = true;
+        if !self.showing_favorites() {
+            self.library.matches.clear();
+            self.queue_thumbnails();
+        }
         let exts = self.extensions.clone();
         let path = path.to_owned();
         let task = cx.background_executor().spawn(async move { files::entries(&path, &exts) });
         cx.spawn(async move |this, cx| {
             let list = task.await;
             let _ = this.update(cx, move |view, cx| {
-                if !view.closing && view.folder.as_ref() == Some(&folder) {
+                if !view.closing && view.library.directory_id == id && view.folder.as_ref() == Some(&folder) {
+                    view.library.reading = false;
                     view.siblings = list.iter().map(|e| e.path.clone()).collect();
                     view.folder_entries = list;
-                    view.reset_folder_selection();
-                    view.queue_thumbnails();
+                    view.scroll_strip_to_active();
+                    if !view.showing_favorites() {
+                        view.reset_folder_selection();
+                        view.queue_thumbnails();
+                    }
                     cx.notify();
                 }
             });
@@ -322,6 +366,7 @@ impl Viewer {
     }
 
     fn start_load(&mut self, side: Side, path: PathBuf, view: LoadView, cx: &mut Context<Self>) {
+        self.game.clear();
         let start = Instant::now();
         let path = std::path::absolute(&path).unwrap_or(path);
         self.seq += 1;
@@ -351,77 +396,42 @@ impl Viewer {
         self.selected_scene().map(|s| s.path.as_path()).or(self.requested.as_deref())
     }
 
-    pub(super) fn filtered_entries(&self) -> Vec<files::Entry> {
-        self.folder_entries.iter().filter(|e| files::matches_query(&e.path, &self.query)).cloned().collect()
-    }
-
-    fn reset_folder_selection(&mut self) {
-        let list = self.filtered_entries();
-        let active = self.active_path().map(|p| p.to_owned());
-        self.folder_sel = active.and_then(|a| list.iter().position(|e| e.path == a)).unwrap_or(0);
-    }
-
-    fn folder_selected(&self) -> Option<PathBuf> {
-        let list = self.filtered_entries();
-        if list.is_empty() {
-            return None;
-        }
-        Some(list[self.folder_sel.min(list.len() - 1)].path.clone())
-    }
-
     pub(super) fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == mode || self.closing {
             return;
         }
         self.invalidate_navigation();
+        self.game.clear();
+        if self.mode == Mode::Inspect {
+            self.leave_surface();
+        }
         self.tools.panel = None;
         if self.tools.measuring && self.tools.line.is_some_and(|l| l.last.is_none()) {
             self.clear_measurement();
         }
         self.tools.measuring = false;
         self.tools.aim = None;
+        let leaving_saved = self.showing_favorites();
+        self.library.confirm_clear = false;
         self.mode = mode;
         self.sync_comparison(cx);
         match mode {
             Mode::Folder => {
                 self.only = false;
-                self.reset_folder_selection();
-                self.queue_thumbnails();
+                self.refresh_library(cx);
                 window.focus(&self.search_focus, cx);
             }
-            Mode::View | Mode::Inspect | Mode::Compare => window.focus(&self.focus[view::VIEWPORT], cx),
+            Mode::View | Mode::Inspect | Mode::Compare => {
+                if leaving_saved {
+                    self.reset_folder_selection();
+                    self.queue_thumbnails();
+                }
+                self.scroll_strip_to_active();
+                window.focus(&self.focus[view::VIEWPORT], cx);
+            }
         }
         self.update_visibility();
         cx.notify();
-    }
-
-    /// Заказывает миниатюры отсутствующих файлов папки новым поколением:
-    /// события прежнего поколения интерфейс отбросит, поток — прервёт пакет.
-    pub(super) fn queue_thumbnails(&mut self) {
-        if self.closing {
-            return;
-        }
-        self.thumb_pending.clear();
-        let paths: Vec<PathBuf> = self
-            .folder_entries
-            .iter()
-            .take(MAX_THUMBS)
-            .map(|e| e.path.clone())
-            .filter(|p| !self.thumbs.contains_key(p) && !self.thumb_failed.contains(p))
-            .collect();
-        if paths.is_empty() && self.thumb_service.is_none() {
-            return;
-        }
-        if self.thumb_service.is_none() {
-            self.thumb_service = Some(ThumbService::spawn(self.worker.event_sender()));
-        }
-        self.thumb_generation += 1;
-        for path in &paths {
-            self.thumb_pending.insert(path.clone());
-        }
-        if let Some(service) = &self.thumb_service {
-            service.queue(self.thumb_generation, self.thumb_bg, paths);
-        }
     }
 
     pub(super) fn open_card(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -443,15 +453,15 @@ impl Viewer {
     }
 
     fn open_first_filtered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(first) = self.filtered_entries().first() {
+        if let Some(first) = self.matched(0) {
             let path = first.path.clone();
             self.open_card(path, window, cx);
         }
     }
 
     fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.folder_selected() {
-            self.open_card(path, window, cx);
+        if let Some(entry) = self.matched(self.folder_sel) {
+            self.open_card(entry.path.clone(), window, cx);
         }
     }
 
@@ -472,7 +482,7 @@ impl Viewer {
         if window.focused(cx) != Some(self.focus[view::FOLDER].clone()) {
             return false;
         }
-        let len = self.filtered_entries().len();
+        let len = self.library.matches.len();
         if len == 0 {
             return matches!(key, "left" | "right" | "up" | "down" | "home" | "end" | "enter");
         }
@@ -486,8 +496,8 @@ impl Viewer {
                 }
             }
             "right" => (sel + 1) % len,
-            "up" => (sel + len - 4.min(len)) % len,
-            "down" => (sel + 4.min(len)) % len,
+            "up" => (sel + len - self.library.columns.max(1).min(len)) % len,
+            "down" => (sel + self.library.columns.max(1).min(len)) % len,
             "home" => 0,
             "end" => len - 1,
             "enter" => {
@@ -497,6 +507,7 @@ impl Viewer {
             _ => return false,
         };
         self.folder_sel = next;
+        self.scroll_to_selection();
         cx.notify();
         true
     }
@@ -606,6 +617,7 @@ impl Viewer {
         if self.help.is_open() {
             self.help.complete(window, cx);
         } else {
+            self.help_scroll.set_offset(Default::default());
             self.help.open(window, cx);
         }
         self.update_visibility();
@@ -732,6 +744,9 @@ impl Viewer {
         if !self.can_navigate() {
             return false;
         }
+        if self.flat_input(input, window, cx) {
+            return false;
+        }
         match input {
             InputEvent::Down { button, x, y, shift } => {
                 window.focus(&self.focus[view::VIEWPORT], cx);
@@ -790,12 +805,28 @@ impl Viewer {
                         self.index_folder(&path, cx);
                     }
                 }
-                Evt::Version(v) => self.version = v,
+                Evt::Version(v) => {
+                    self.version = v;
+                    if !self.entries().is_empty() {
+                        self.queue_thumbnails();
+                    }
+                }
                 Evt::Result(result) => {
                     changed = false;
                     self.finish_load(*result, cx);
                 }
                 Evt::Captured(result) => self.finish_capture(result, cx),
+                Evt::ReviewReady => self.receive_review(),
+                Evt::Surface { id, version, settings, result } => {
+                    self.accept_surface(id, version, settings, result, cx)
+                }
+                Evt::Playback { versions, motion } => {
+                    if versions == self.versions() {
+                        self.accept_motion(*motion);
+                        self.refresh_transport(window, cx);
+                        cx.notify();
+                    }
+                }
                 Evt::Fitted { seq, revision, state } if seq == self.seq && revision == self.revision => {
                     if let Some(scene) = &mut self.scene
                         && state != scene.state
@@ -809,21 +840,26 @@ impl Viewer {
                     changed |= self.picked(version, point);
                 }
                 Evt::Thumbnail { generation, path, raw } => {
-                    if generation == self.thumb_generation {
-                        match raw {
-                            Some((w, h, rgba)) => {
-                                if let Some(icon) = RasterIcon::from_rgba(w, h, &rgba) {
-                                    self.thumbs.insert(path.clone(), icon);
-                                    self.thumb_failed.remove(&path);
-                                } else {
-                                    self.thumb_failed.insert(path.clone());
-                                }
+                    if generation == self.thumb_generation && self.library.visible.contains(&path) {
+                        if let Some(icon) = raw.and_then(|(w, h, rgba)| RasterIcon::from_rgba(w, h, &rgba)) {
+                            self.thumb_failed.remove(&path);
+                            if let Some(RasterIcon::Render(old)) = self.thumbs.insert(path, icon) {
+                                let _ = window.drop_image(old);
                             }
-                            None => {
-                                self.thumb_failed.insert(path.clone());
-                            }
+                        } else {
+                            self.thumb_failed.insert(path);
                         }
-                        self.thumb_pending.remove(&path);
+                    }
+                }
+                Evt::Thumbnails(progress) if progress.generation == self.thumb_generation => {
+                    self.worker.send(Cmd::Thumbnails(progress));
+                    self.library.progress = progress;
+                    if self.library.cache_open
+                        && progress.total > 0
+                        && progress.done == progress.total
+                        && !self.library.confirm_clear
+                    {
+                        self.cache_operation(false, cx);
                     }
                 }
                 Evt::Dropped(path) => self.open_path(path, window, cx),
@@ -864,6 +900,12 @@ impl Viewer {
             cx.stop_propagation();
             return;
         }
+        if self.surface_key(key.key.as_str(), key.modifiers.shift, cx)
+            || self.motion_key(key.key.as_str(), key.modifiers.shift)
+        {
+            cx.stop_propagation();
+            return;
+        }
         match key.key.as_str() {
             "a" | "ф" if self.mode == Mode::Compare => self.show_comparison(Display::Full(Side::A), cx),
             "b" | "и" if self.mode == Mode::Compare => self.show_comparison(Display::Full(Side::B), cx),
@@ -895,9 +937,19 @@ impl Viewer {
         if key.key == "f1" {
             self.toggle_help(window, cx);
         } else if self.help.is_open() {
-            return;
-        } else if self.tools_key(event, window, cx) {
+            if !self.scroll_help(&key.key) {
+                return;
+            }
+            cx.notify();
+        } else if self.library_key(event, window, cx) || self.tools_key(event, window, cx) {
             // Ввод в панели и команды инструментов обработаны до клавиш сцены.
+        } else if key.modifiers.control && !key.modifiers.alt && matches!(key.key.as_str(), "i" | "I" | "ш" | "Ш") {
+            if self.mode == Mode::Inspect {
+                self.set_panel(None, window, cx);
+            } else {
+                self.set_mode(Mode::Inspect, window, cx);
+            }
+            self.surface_tab(true, window, cx);
         } else if key.modifiers.control && matches!(key.key.as_str(), "f" | "F" | "k" | "K" | "а" | "А" | "к" | "К")
         {
             if self.mode == Mode::Folder {
@@ -919,9 +971,20 @@ impl Viewer {
             self.open_dialog(cx);
         } else if key.key == "escape" && self.only {
             self.toggle_only(window, cx);
-        } else if key.key == "escape" && self.mode == Mode::Inspect && self.inspect_info.take().is_some() {
+        } else if key.key == "escape"
+            && self.mode == Mode::Inspect
+            && (self.inspect_info.take().is_some() || self.surface.help.take().is_some())
+        {
             window.focus(&self.focus[view::VIEWPORT], cx);
             cx.notify();
+        } else if key.key == "escape"
+            && self.mode == Mode::Inspect
+            && (self.surface.busy
+                || self.surface.shown.mode != faska::surface::Mode::Model
+                || self.surface.problem.is_some())
+        {
+            self.show_surface(faska::surface::Mode::Model, cx);
+            window.focus(&self.focus[view::VIEWPORT], cx);
         } else if key.key == "escape" && self.info {
             self.info = false;
             window.focus(&self.focus[view::VIEWPORT], cx);

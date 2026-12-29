@@ -1,5 +1,151 @@
 # Changelog
 
+## 0.5.0
+
+Play motion, compare poses and check an export against your project's limits
+before bringing it into a game. This release also adds surface diagnostics,
+favorites, a persistent thumbnail cache and an optional File Explorer command.
+
+### Animation
+
+- Open an animated model paused at its first pose. Drag the timeline, enter a
+  time in seconds or use **Space** to play and pause. **Shift+Space** stops
+  and rewinds. Static models keep the full viewport.
+- Use **↑** and **↓** to step forward and back by a frame, or hold **Shift**
+  to jump between keys. The frame step defaults to 25 fps and can be set
+  from 1 to 1,000 fps independently of playback speed.
+- Open **Animation** with **Ctrl+J**. Choose one clip, add or remove clips,
+  select all or search a long list. Set speed from 0.25× to 4×, reverse the
+  direction and choose Once, Loop or Bounce.
+- Compare two clips by their progress through each interval. For example,
+  halfway through 1–3 s on A and 4–8 s on B shows 2 s and 6 s. Swapping A
+  and B keeps each file's clips. A static side stays still.
+- Preserve the displayed pose when inspecting materials or saving a PNG.
+  Hidden time does not advance the animation. Starting a measurement pauses
+  playback; moving to a different pose clears the previous measurement.
+- Match clips by unique name after re-export. Report a missing clip, failed
+  seek or unavailable channel. When a new frame cannot be shown, keep the
+  last confirmed time and poses.
+- Open a warning on the timeline to see the affected clip number and, in
+  Compare, the side. Each affected clip also carries a note in the list.
+- Long clip names leave the add and remove buttons accessible. Hover to see
+  the name wrapped inside the panel. For very long names, select one clip and
+  open Animation details to read the full name. Reopening Animation clears
+  the search and keeps the selected clips.
+
+### Game asset review
+
+- Press **Ctrl+G** to inspect the displayed version and its local resources.
+  Compare applies one profile to both models and shows B minus A. When an
+  import fails, switch between the last displayed version and the available
+  data from the failed attempt.
+- Count source geometry and scene instances separately. Check indices,
+  transforms, world bounds, scale, winding, duplicate and degenerate faces,
+  open edges and edges shared by more than two faces.
+- Check normals, tangents and UV sets, including overlaps with positive area,
+  collapsed triangles, mirrored faces and coordinates outside the unit square.
+  Review material bindings, missing and unused maps, image dimensions, alpha
+  modes and an estimated RGBA8 texture budget.
+- Compare explicit LOD chains and suspected groups identified by name. Check
+  joints, bind matrices, original weights, influences, morph targets, channel
+  targets, key order, rotation values and cubic spline data.
+- Press **Ctrl+Shift+G** to set six numeric budgets and five LOD and UV rules.
+  A blank budget has no limit. Zero is a real limit. Changing the profile
+  reevaluates the current results without rereading models.
+- Filter **Findings** by status and search with **Ctrl+F**. Search accepts
+  localized values, limits and the original units. Copy selected
+  rows with **Ctrl+C** outside a text field. **Ctrl+Shift+S** saves a new
+  `faska.game-review` version 1 JSON report with all findings, the profile,
+  completeness flags and comparison deltas. Reports keep model names and
+  omit full paths. An existing report is never overwritten.
+- Reopen the review to clear the search, status filter and row selection
+  while keeping the current results and saved limits.
+
+### Inspect surfaces
+
+- Open **Inspect → Surface** with **Ctrl+I**. Press **N** to show normal
+  directions. Color and text distinguish original normals from calculated
+  face normals.
+- Press **U** for a UV checker, **L** for a flat UV layout and **V** or
+  **Shift+V** to move between UV sets. Zoom and pan the layout independently
+  of the 3D camera. **Home** fits all islands, including those outside 0–1.
+- Press **A** to inspect alpha, including material factors, vertex colors,
+  texture alpha and mask cutoffs. Press **O** to adjust overall opacity
+  between 0% and 100%. The starting value is 45%.
+- Press **0** to restore the model. Diagnostic views preserve the original
+  scene for picking, retain the camera and animation position, and appear
+  in snapshots. Folder previews continue to use the original materials.
+- Press **F1** for the updated shortcuts. Scroll with the arrow keys or
+  Page Up and Page Down. Home and End jump to the first and last entries.
+- Windows UI Automation now exposes the text of notes, full clip names,
+  labeled measurements and review metrics, and each action with its shortcut
+  in the help dialog.
+
+### Folder, favorites and cache
+
+- Remove the 256-file preview limit. The grid builds visible rows first;
+  the strip holds one page and the remaining previews are prepared in the
+  background. **F5** refreshes the current list.
+- Reuse 320 × 180 previews across launches. Keys include model and dependency
+  contents, background, dimensions, renderer and cache format. Corrupt entries
+  are rebuilt. If disk storage is unavailable, visible previews still work
+  in memory.
+- Inspect usage and clear the 512 MiB cache under **Folder → Cache**.
+  Clearing cancels old work and keeps visible previews. Scrolling then uses
+  memory until the list, folder or background changes.
+- Use **Ctrl+D** to toggle a favorite and **Ctrl+Shift+D** to open the
+  searchable list, even in an empty window. Distinguish same-name models by
+  folder. Missing files stay listed so you can restore or remove them.
+  Opening a favorite resumes browsing its actual folder.
+
+### Windows integration and upgrades
+
+- Use **Ctrl+Shift+E** to select the displayed source in File Explorer,
+  including the selected side in Compare. This works without enabling the
+  context menu.
+- **Ctrl+E** opens **Tools → File Explorer**. Enable **Open in Faska** for
+  the current user, update it after moving the executable or disable it before
+  removing the app. The default application and neighboring commands are
+  preserved. On Windows 11, look under **Show more options**.
+- The equivalent commands are `--install-explorer`, `--update-explorer`
+  and `--remove-explorer`. Installation uses supported F3D readers; removal
+  works without F3D. Registration checks ownership and contents, reports
+  conflicts and rolls back completed writes on failure.
+- Extract the ZIP to a local folder. Existing 0.4.0 bookmarks keep their
+  format. Favorites and review limits use separate `favorites.json` and
+  `game-profile.json` files under `%LOCALAPPDATA%\Faska`. Only generated
+  previews live in `thumbs`. F3D 3.5.0 remains a separate installation.
+- Faska checks favorites, bookmarks, review limits, cache entries and lock
+  files before opening them. A link in place of a profile file is rejected.
+- Windows packaging remaps local build paths in native C headers as well as
+  Rust sources, keeping ufbx assertions enabled.
+
+### Format coverage and verification
+
+- Inspect glTF 2 (GLB or JSON), OBJ/MTL, STL, PLY and FBX source data.
+  Text and binary FBX use ufbx 0.11.8 with independent external loading
+  disabled. Local buffers, maps and material libraries must stay under the
+  model's directory. Keep their relative paths when moving a model.
+- Checked three poses for node, joint and morph animation in GLB and glTF.
+  The F3D 3.5.0 reader animated the node and joint in both text and binary
+  FBX, but skipped the morph. Select one clip and use **Inspect → Normals**
+  or **Alpha channel** to check the shape directly from the FBX data. All three
+  poses were visible in the alpha view.
+- For Draco and meshopt, review requires a complete uncompressed fallback
+  for the affected geometry.
+  Unsupported data and checks that hit a resource limit are marked as skipped.
+- Verified synchronized poses, UV sets, alpha masks, overlapping translucent
+  surfaces, failed exports and retry, profile persistence, read-only source
+  files and JSON deltas after re-export. A second pass over 300 distinct OBJ
+  models reused the thumbnail cache with zero new preview renders.
+- Tested bookmarks in both directions with Faska 0.4.0.14. After saving a
+  second view in 0.5.0, the older viewer restored both the perspective and
+  orthographic views and left bookmarks, favorites and review limits intact.
+- Verified the Explorer command in an isolated Windows 10 registry hive,
+  including opening a file before and after moving Faska, selecting A and B
+  in their folders, detecting conflicts and removing the command without F3D.
+  The Windows 11 menu has not been tested directly.
+
 ## 0.4.0
 
 Compare two exports from the same viewpoint, keep an eye on the next export

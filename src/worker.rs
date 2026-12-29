@@ -7,8 +7,10 @@ use crate::f3d::f3d_lock;
 use crate::inspect::Appearance;
 use crate::render::{Composition, Guides, Layer, View};
 use crate::wgl::GlWindow;
+use faska::animation::{Action, Player, Problem, Track};
 use faska::compare::{Comparison, Layout, Pair, Side};
 use faska::resources::{self, Snapshot};
+use faska::surface;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
@@ -55,12 +57,47 @@ pub struct Stamp {
     pub versions: Pair<Option<u64>>,
     pub layout: Layout,
     pub view: View,
+    /// Во время воспроизведения снимаем последний показанный кадр.
+    pub pose: Option<u64>,
+    pub surface: surface::Settings,
+}
+
+#[derive(Debug)]
+pub struct SurfaceData {
+    pub source: Arc<surface::Source>,
+    indices: Arc<[usize]>,
+    time: f64,
+    geometry: surface::Geometry,
+    maps: surface::Images,
+}
+
+impl SurfaceData {
+    pub fn prepare(
+        source: Arc<surface::Source>,
+        settings: surface::Settings,
+        player: &Player,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, surface::Error> {
+        let indices = player.tracks.0.selected.clone();
+        let time = player.time(Side::A);
+        let geometry = source.build(settings, &indices, time, cancelled)?;
+        let maps = source.images(&geometry, crate::wic::rgba, cancelled)?;
+        Ok(Self { source, indices, time, geometry, maps })
+    }
+}
+
+#[derive(Debug)]
+pub struct SurfaceRequest {
+    pub id: u64,
+    pub version: u64,
+    pub settings: surface::Settings,
+    pub prepared: Option<Box<SurfaceData>>,
 }
 
 #[derive(Debug)]
 pub struct Prepared {
     request: Request,
-    data: Result<Option<Snapshot>, (LoadError, PathBuf)>,
+    data: Result<Option<Snapshot>, (LoadError, PathBuf, Option<Snapshot>)>,
 }
 
 #[derive(Debug)]
@@ -69,7 +106,15 @@ pub struct ResultView {
     pub side: Side,
     pub scenes: Pair<Option<Scene>>,
     pub appearance: Appearance,
+    pub motion: Motion,
     pub error: Option<(LoadError, PathBuf)>,
+    pub rejected: Option<Snapshot>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Motion {
+    pub player: Player,
+    pub pose: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,12 +128,16 @@ pub enum LoadError {
 
 #[derive(Debug)]
 pub enum Cmd {
+    Thumbnails(crate::thumbs::Progress),
+    Surface(SurfaceRequest),
+    ClearSurface,
     Load(Request),
     Prepared(Box<Prepared>),
     Cancel { side: Side, seq: u64 },
     Swap,
     Compare(Option<Comparison>),
     Guides(Guides),
+    Playback { versions: Pair<Option<u64>>, seek: Option<u64>, action: Action },
     Capture { seq: u64, stamp: Box<Stamp>, target: capture::Target, alpha: bool },
     Fit { seq: u64, revision: u64 },
     Camera { seq: u64, state: CamState },
@@ -102,10 +151,22 @@ pub enum Cmd {
 
 #[derive(Debug)]
 pub enum Evt {
+    Thumbnails(crate::thumbs::Progress),
+    Surface {
+        id: u64,
+        version: u64,
+        settings: surface::Settings,
+        result: Result<surface::Info, surface::Error>,
+    },
     Readers(Vec<String>),
     Version(String),
     Result(Box<ResultView>),
+    Playback {
+        versions: Pair<Option<u64>>,
+        motion: Box<Motion>,
+    },
     Captured(Result<(), capture::Error>),
+    ReviewReady,
     Fitted {
         seq: u64,
         revision: u64,
@@ -146,9 +207,19 @@ pub enum InputEvent {
 const STOP: u64 = u64::MAX;
 
 #[derive(Clone, Default)]
-struct Latest(Arc<Mutex<Pair<u64>>>);
+struct Latest(Arc<Mutex<Pair<u64>>>, Arc<Mutex<u64>>);
 
 impl Latest {
+    fn seek(&self, id: u64) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = id;
+    }
+
+    fn if_current<T>(&self, seek: Option<u64>, action: impl FnOnce() -> T) -> Option<T> {
+        let Some(id) = seek else { return Some(action()) };
+        let value = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        (*value == id).then(action)
+    }
+
     fn request(&self, side: Side, seq: u64) {
         let mut ids = self.0.lock().unwrap_or_else(|e| e.into_inner());
         ids[side] = ids[side].max(seq);
@@ -234,6 +305,7 @@ impl WorkerHandle {
                 return;
             }
             Cmd::Cancel { side, seq } => self.latest.request(side, seq),
+            Cmd::Playback { seek: Some(id), .. } => self.latest.seek(id),
             Cmd::Shutdown => {
                 for side in Side::BOTH {
                     self.latest.request(side, STOP);
@@ -288,11 +360,11 @@ fn read_files(requests: Receiver<Request>, ready: Sender<Cmd>, latest: Latest) {
             continue;
         }
         let data = if matches!(request.view, LoadView::RestoreMaterial(_)) {
-            File::open(&request.path).map(|_| None).map_err(|e| (io_error(e.kind()), request.path.clone()))
+            File::open(&request.path).map(|_| None).map_err(|e| (io_error(e.kind()), request.path.clone(), None))
         } else {
-            resources::prepare_until(&request.path, || !latest.is(request.side, request.seq))
+            resources::prepare_for_view(&request.path, || !latest.is(request.side, request.seq))
                 .map(Some)
-                .map_err(|e| (io_error(e.kind), e.path))
+                .map_err(|e| (io_error(e.kind), e.path, e.partial))
         };
         if latest.is(request.side, request.seq)
             && ready.send(Cmd::Prepared(Box::new(Prepared { request, data }))).is_err()
@@ -351,6 +423,7 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
     let mut rect = [0; 4];
     let mut visible = true;
     let mut dirty = false;
+    let mut clock = PlaybackClock::default();
     'render: loop {
         dirty |= window.pump();
         let first = match rx.recv_timeout(Duration::from_millis(8)) {
@@ -364,6 +437,14 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
         for cmd in first.into_iter().chain(rx.try_iter()) {
             match cmd {
                 Cmd::Shutdown => break 'render,
+                Cmd::Thumbnails(p) => trace.log(
+                    "thumbnails",
+                    p.generation,
+                    format_args!(
+                        "done={} total={} hits={} rendered={} unavailable={}",
+                        p.done, p.total, p.hits, p.rendered, p.unavailable
+                    ),
+                ),
                 Cmd::Prepared(item) => {
                     let side = item.request.side;
                     if latest.is(side, item.request.seq) {
@@ -384,7 +465,27 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
                 }
                 Cmd::Compare(compare) => {
                     dirty |= deck.comparison != compare;
-                    deck.comparison = compare;
+                    deck.compare(compare);
+                }
+                Cmd::ClearSurface => {
+                    let _guard = f3d_lock();
+                    dirty |= deck.clear_surface();
+                }
+                Cmd::Surface(req) => {
+                    let _guard = f3d_lock();
+                    if deck.switch_surface(req, &latest, &mut trace) {
+                        dirty = false;
+                    }
+                    clock.reset();
+                }
+                Cmd::Playback { versions, seek, action } => {
+                    if versions == deck.stamp().versions && latest.if_current(seek, || ()).is_some() {
+                        let _guard = f3d_lock();
+                        if deck.playback(Some(action), Duration::ZERO, &latest, seek, &mut trace) {
+                            dirty = false;
+                        }
+                        clock.reset();
+                    }
                 }
                 Cmd::Guides(next) => {
                     dirty |= deck.guides != next;
@@ -441,6 +542,7 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
         }
         let on_screen = window.sync(rect, visible && deck.has_model());
         if deck.size.0 < 2 || deck.size.1 < 2 {
+            clock.reset();
             continue;
         }
         for side in Side::BOTH {
@@ -451,11 +553,28 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
                 if deck.commit(*prepared, &latest, &mut trace) {
                     dirty = false;
                 }
+                clock.reset();
+            }
+        }
+        if let Some(elapsed) = clock.elapsed(Instant::now(), on_screen && deck.motion.player.playing) {
+            let _guard = f3d_lock();
+            if deck.playback(None, elapsed, &latest, None, &mut trace) {
+                dirty = false;
             }
         }
         if dirty && on_screen && deck.has_model() && latest.current() != STOP {
             let _guard = f3d_lock();
-            deck.composition().draw(&window, deck.guides).ok_or("F3D failed to render the model")?;
+            if deck.draw_with(&deck.motion.player, deck.guides).is_none() {
+                if !deck.clear_surface() || deck.draw_with(&deck.motion.player, deck.guides).is_none() {
+                    return Err("F3D failed to render the model".into());
+                }
+                let _ = tx.send(Evt::Surface {
+                    id: 0,
+                    version: deck.stamp().versions.0.unwrap_or(0),
+                    settings: Default::default(),
+                    result: Err(surface::Error::Render),
+                });
+            }
             if !window.present() {
                 return Err("SwapBuffers failed".into());
             }
@@ -469,9 +588,48 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
     Ok(())
 }
 
+#[derive(Default)]
+struct PlaybackClock(Option<Instant>);
+
+impl PlaybackClock {
+    fn reset(&mut self) {
+        self.0 = None;
+    }
+
+    fn elapsed(&mut self, now: Instant, visible_and_playing: bool) -> Option<Duration> {
+        if !visible_and_playing {
+            self.reset();
+            return None;
+        }
+        let previous = *self.0.get_or_insert(now);
+        let dt = now.saturating_duration_since(previous);
+        if dt < Duration::from_micros(16_000) {
+            return None;
+        }
+        self.0 = Some(now);
+        Some(dt)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_clock_excludes_hidden_and_paused_time() {
+        let mut clock = PlaybackClock::default();
+        let mut now = Instant::now();
+        assert_eq!(clock.elapsed(now, true), None);
+        for _ in 0..2 {
+            now += Duration::from_millis(20);
+            assert_eq!(clock.elapsed(now, true), Some(Duration::from_millis(20)));
+            for _ in 0..1000 {
+                now += Duration::from_millis(10);
+                assert_eq!(clock.elapsed(now, false), None);
+            }
+            assert_eq!(clock.elapsed(now, true), None);
+        }
+    }
 
     #[test]
     fn only_latest_load_can_publish_a_frame_or_error() {

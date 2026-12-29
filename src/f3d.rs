@@ -5,6 +5,8 @@
 
 use crate::camera::CamState;
 use crate::inspect::Appearance;
+use faska::animation::{MAX_CLIPS, MAX_KEYS, Track};
+use faska::resources::Snapshot;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -137,6 +139,13 @@ pub struct Api {
     scene_add: FnSceneAdd,
     scene_supports: FnSceneAdd,
     scene_clear: FnEngineDel,
+    scene_animations: FnImgInt,
+    animation_range: unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64),
+    animation_time: unsafe extern "C" fn(*mut c_void, f64),
+    animation_keys: unsafe extern "C" fn(*mut c_void, *mut u32) -> *mut f64,
+    free_keys: unsafe extern "C" fn(*mut f64),
+    set_indices: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_int, usize),
+    get_indices: unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_int, *mut usize),
     window_set_size: FnSetSize,
     window_render: FnRender,
     window_get_camera: FnGetObj,
@@ -200,6 +209,13 @@ impl Api {
             scene_add: unsafe { std::mem::transmute(sym!("f3d_scene_add")) },
             scene_supports: unsafe { std::mem::transmute(sym!("f3d_scene_supports")) },
             scene_clear: unsafe { std::mem::transmute(sym!("f3d_scene_clear")) },
+            scene_animations: unsafe { std::mem::transmute(sym!("f3d_scene_available_animations")) },
+            animation_range: unsafe { std::mem::transmute(sym!("f3d_scene_animation_time_range")) },
+            animation_time: unsafe { std::mem::transmute(sym!("f3d_scene_load_animation_time")) },
+            animation_keys: unsafe { std::mem::transmute(sym!("f3d_scene_get_animation_keyframes")) },
+            free_keys: unsafe { std::mem::transmute(sym!("f3d_scene_free_animation_keyframes")) },
+            set_indices: unsafe { std::mem::transmute(sym!("f3d_options_set_as_int_vector")) },
+            get_indices: unsafe { std::mem::transmute(sym!("f3d_options_get_as_int_vector")) },
             window_set_size: unsafe { std::mem::transmute(sym!("f3d_window_set_size")) },
             window_render: unsafe { std::mem::transmute(sym!("f3d_window_render")) },
             window_get_camera: unsafe { std::mem::transmute(sym!("f3d_window_get_camera")) },
@@ -303,12 +319,26 @@ impl Engine {
         }
     }
 
-    /// Расширения всех доступных модулей чтения, в нижнем регистре.
     pub fn reader_extensions(&self) -> Vec<String> {
+        self.api.reader_extensions()
+    }
+}
+
+impl Api {
+    /// Для регистрации команды нужны только плагины, без окна и контекста OpenGL.
+    pub fn discover_readers() -> Result<Vec<String>, String> {
+        let _guard = f3d_lock();
+        let api = Self::load()?;
+        unsafe { (api.autoload_plugins)() };
+        Ok(api.reader_extensions())
+    }
+
+    /// Расширения всех доступных модулей чтения, в нижнем регистре.
+    fn reader_extensions(&self) -> Vec<String> {
         let mut out = Vec::new();
         unsafe {
             let mut count: c_int = 0;
-            let arr = (self.api.engine_get_readers_info)(&mut count);
+            let arr = (self.engine_get_readers_info)(&mut count);
             if arr.is_null() {
                 return out;
             }
@@ -323,11 +353,13 @@ impl Engine {
                     exts = exts.add(1);
                 }
             }
-            (self.api.engine_free_readers_info)(arr as *mut c_void);
+            (self.engine_free_readers_info)(arr as *mut c_void);
         }
         out
     }
+}
 
+impl Engine {
     pub fn set_background(&self, rgb: [f64; 3]) {
         unsafe {
             (self.api.options_set_double_vec)(self.options, c"render.background.color".as_ptr(), rgb.as_ptr(), 3)
@@ -336,6 +368,19 @@ impl Engine {
 
     pub fn set_light_intensity(&self, v: f64) {
         unsafe { (self.api.options_set_double)(self.options, c"render.light.intensity".as_ptr(), v) };
+    }
+
+    /// Только на временном движке: сброс этой опции не возвращает
+    /// исходную непрозрачность уже импортированных материалов в F3D 3.5.
+    pub fn set_opacity(&self, percent: u8) {
+        unsafe {
+            (self.api.options_set_bool)(self.options, c"render.effect.blending.enable".as_ptr(), 1);
+            (self.api.options_set_double)(
+                self.options,
+                c"model.color.opacity".as_ptr(),
+                f64::from(percent.min(100)) / 100.,
+            );
+        }
     }
 
     /// Пустые пути снимают текстуры, а одноцветная шкала перекрывает цвета
@@ -409,7 +454,20 @@ impl Engine {
         unsafe { (self.api.window_set_size)(self.window, w, h) };
     }
 
+    fn reader_for(&self, path: &Path) {
+        // Автоопределение в 3.5.0 пропускает текстовые FBX. Для следующей
+        // миниатюры обязательно снимаем выбор, даже если импорт не удался.
+        unsafe {
+            if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("fbx")) {
+                (self.api.options_set_string)(self.options, c"scene.force_reader".as_ptr(), c"FBX".as_ptr());
+            } else {
+                (self.api.options_reset)(self.options, c"scene.force_reader".as_ptr());
+            }
+        }
+    }
+
     pub fn supports(&self, path: &Path) -> bool {
+        self.reader_for(path);
         let Ok(name) = CString::new(path.to_string_lossy().as_bytes()) else { return false };
         unsafe { (self.api.scene_supports)(self.scene, name.as_ptr()) != 0 }
     }
@@ -419,6 +477,7 @@ impl Engine {
         if !crate::files::standalone(path) {
             return false;
         }
+        self.reader_for(path);
         let text = path.to_string_lossy().into_owned();
         let Ok(cpath) = CString::new(text) else { return false };
         unsafe { (self.api.scene_add)(self.scene, cpath.as_ptr()) == 1 }
@@ -431,9 +490,61 @@ impl Engine {
     /// Опции материала должны быть установлены до создания объектов новой сцены.
     pub fn load_model(&self, path: &Path, appearance: Appearance) -> bool {
         self.clear_scene();
+        unsafe { (self.api.set_indices)(self.options, c"scene.animation.indices".as_ptr(), &0, 1) };
         self.appearance.set(None);
         self.apply_appearance(appearance);
         self.add_file(path)
+    }
+
+    pub fn track(&self, source: &Snapshot) -> Track {
+        let count = unsafe { (self.api.scene_animations)(self.scene) } as usize;
+        if count == 0 || count > MAX_CLIPS {
+            return Track { unavailable: count != 0 || !source.clips().is_empty(), ..Track::default() };
+        }
+        let mut track = Track { count, ..Default::default() };
+        if source.clips().len() == count {
+            track.names = source.clips().iter().map(|c| c.name.clone()).collect();
+            track.limits = source.clips().iter().map(|c| c.limit).collect();
+        }
+        track
+    }
+
+    pub fn select(&self, mut track: Track, indices: &[usize], gltf: bool) -> Option<Track> {
+        if indices.is_empty()
+            || indices.len() > track.count
+            || indices.iter().any(|&i| i >= track.count)
+            || !indices.windows(2).all(|v| v[0] < v[1])
+        {
+            return None;
+        }
+        let list: Vec<c_int> = indices.iter().map(|&i| i as c_int).collect();
+        let name = c"scene.animation.indices".as_ptr();
+        let mut read = vec![0; MAX_CLIPS];
+        let mut size = read.len();
+        let (mut start, mut end) = (f64::NAN, f64::NAN);
+        let mut n = 0;
+        let keys = unsafe {
+            (self.api.set_indices)(self.options, name, list.as_ptr(), list.len());
+            (self.api.get_indices)(self.options, name, read.as_mut_ptr(), &mut size);
+            if read.get(..size) != Some(&list[..]) {
+                return None;
+            }
+            (self.api.animation_range)(self.scene, &mut start, &mut end);
+            let ptr = (self.api.animation_keys)(self.scene, &mut n);
+            if ptr.is_null() {
+                (n == 0).then(Vec::new)
+            } else {
+                let copied = (n as usize <= MAX_KEYS).then(|| std::slice::from_raw_parts(ptr, n as usize).to_vec());
+                (self.api.free_keys)(ptr);
+                copied
+            }
+        }?;
+        track.selected = indices.into();
+        track.with_times([start, end], keys, gltf)
+    }
+
+    pub fn pose(&self, seconds: f64) {
+        unsafe { (self.api.animation_time)(self.scene, seconds) };
     }
 
     /// Начальный вид всегда строится с одного направления и для фактических размеров окна.

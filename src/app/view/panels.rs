@@ -3,6 +3,7 @@
 use super::*;
 use crate::capture;
 use faska::compare::PickError;
+use faska::shell::{ExplorerAction, RevealError, ShellError, supported_extensions};
 use tools::{Dimensions, Message};
 
 pub(super) fn capture_message(t: &Text, result: Result<(), capture::Error>) -> &'static str {
@@ -35,7 +36,12 @@ fn group() -> Div {
 
 impl Viewer {
     pub(in crate::app) fn track_tools_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        for index in (56..=59).chain(63..=65).chain(68..super::FOCUS_COUNT) {
+        for index in (56..=59)
+            .chain(63..=65)
+            .chain(68..tools::BOOK_FIRST + tools::PAGE)
+            .chain(100..180)
+            .chain(explorer::OPEN..=explorer::REMOVE)
+        {
             cx.on_focus(&self.focus[index], window, move |this, w, cx| {
                 if w.last_input_was_keyboard() && this.tools.panel.is_some() {
                     let scroll = &this.tools.scroll;
@@ -53,6 +59,14 @@ impl Viewer {
                             scroll.scroll_to_item(offset + 2 + pos % tools::PAGE);
                         }
                         76..=77 => scroll.scroll_to_bottom(),
+                        100..=135 => this.focus_transport(index, offset),
+                        136 => scroll.scroll_to_item(4 + usize::from(this.has_motion())),
+                        137..=179 => scroll.scroll_to_item(this.game.focus_row(index) + offset),
+                        explorer::OPEN => scroll.scroll_to_item(5 + usize::from(this.has_motion())),
+                        explorer::REVEAL => scroll.scroll_to_item(offset),
+                        explorer::REFRESH => scroll.scroll_to_item(offset + 1),
+                        explorer::APPLY => scroll.scroll_to_item(offset + 2),
+                        explorer::REMOVE => scroll.scroll_to_item(offset + 3),
                         tools::BOOK_FIRST.. => scroll.scroll_to_item(offset + 2 + index - tools::BOOK_FIRST),
                         _ => scroll.scroll_to_item(0),
                     }
@@ -66,52 +80,55 @@ impl Viewer {
     pub(super) fn comparison_bar(&self, p: Palette, t: &Text, cx: &Context<Self>) -> Div {
         let paired = self.other.is_some();
         let can_open = self.fatal.is_none() && !self.selecting && !self.closing;
-        let files = |side| {
-            let (id, name, choose, button, focus, select) = match side {
-                Side::A => ("select-a", t.side_a, t.choose_a, "choose-a", 47, 66),
-                Side::B => ("select-b", t.side_b, t.choose_b, "choose-b", 48, 67),
-            };
-            let scene = self.scene_for(side);
-            let mut slot = row().flex_1().min_w(px(0.)).gap(px(sizes::GAP_Y));
-            if let Some(scene) = scene {
-                slot = slot
-                    .child(
-                        Toggle::new(p, id, name, self.selected_side() == side)
-                            .focus(self.h(select))
-                            .label(side.label())
-                            .on_click(cx, move |v, w, cx| {
-                                v.select_side(side, cx);
-                                w.focus(&v.h(VIEWPORT), cx);
-                            }),
-                    )
-                    .child(div().min_w(px(0.)).flex_1().overflow_hidden().child(
-                        Mono::at(p, format!("{id}-file").into(), file_name(&scene.path)).color(p.text).truncate(true),
-                    ))
-                    .child(
-                        IconButton::new(p, button, Icon::Folder, choose)
+        let files =
+            |side| {
+                let (id, name, choose, button, focus, select) = match side {
+                    Side::A => ("select-a", t.side_a, t.choose_a, "choose-a", 47, 66),
+                    Side::B => ("select-b", t.side_b, t.choose_b, "choose-b", 48, 67),
+                };
+                let scene = self.scene_for(side);
+                let mut slot = row().flex_1().min_w(px(0.)).gap(px(sizes::GAP_Y));
+                if let Some(scene) = scene {
+                    slot = slot
+                        .child(
+                            Toggle::new(p, id, name, self.selected_side() == side)
+                                .focus(self.h(select))
+                                .label(side.label())
+                                .on_click(cx, move |v, w, cx| {
+                                    v.select_side(side, cx);
+                                    w.focus(&v.h(VIEWPORT), cx);
+                                }),
+                        )
+                        .child(
+                            div().min_w(px(0.)).flex_1().overflow_hidden().child(
+                                mono(p, format!("{id}-file"), file_name(&scene.path)).color(p.text).truncate(true),
+                            ),
+                        )
+                        .child(
+                            IconButton::new(p, button, Icon::Folder, choose)
+                                .focus(self.h(focus))
+                                .disabled(!can_open)
+                                .on_click(cx, move |v, _, cx| v.open_dialog_on(side, cx)),
+                        );
+                } else {
+                    slot = slot.child(
+                        Button::secondary(p, button, choose)
                             .focus(self.h(focus))
                             .disabled(!can_open)
                             .on_click(cx, move |v, _, cx| v.open_dialog_on(side, cx)),
                     );
-            } else {
-                slot = slot.child(
-                    Button::secondary(p, button, choose)
-                        .focus(self.h(focus))
-                        .disabled(!can_open)
-                        .on_click(cx, move |v, _, cx| v.open_dialog_on(side, cx)),
-                );
-                if side == Side::A {
-                    slot = slot.child(
-                        div()
-                            .min_w(px(0.))
-                            .flex_1()
-                            .overflow_hidden()
-                            .child(Note::new(p, "first-a", t.first_in_a).truncate(true)),
-                    );
+                    if side == Side::A {
+                        slot = slot.child(
+                            div()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(note(p, "first-a", t.first_in_a).truncate(true)),
+                        );
+                    }
                 }
-            }
-            slot
-        };
+                slot
+            };
         let layout = Segmented::new(
             p,
             "compare-layout",
@@ -195,7 +212,7 @@ impl Viewer {
             .border_color(p.border)
             .child(bar);
         if self.tools.compare_info {
-            area = area.child(div().pb(px(sizes::GAP_Y)).child(Note::new(p, "comparison-info", t.compare_info)));
+            area = area.child(div().pb(px(sizes::GAP_Y)).child(note(p, "comparison-info", t.compare_info)));
         }
         area
     }
@@ -213,6 +230,9 @@ impl Viewer {
             Panel::Measure => (t.measure, t.measure_help, t.measure_info),
             Panel::Capture => (t.capture, t.capture_help, t.capture_info),
             Panel::Bookmarks => (t.bookmarks, t.book_help, t.book_info),
+            Panel::Animation => (t.animation, t.motion_help, t.motion_info),
+            Panel::Review => (t.game_check, t.game_help, t.game_info),
+            Panel::Explorer => (t.explorer, t.explorer_help, t.explorer_info),
         };
         let mut header = row().flex_none();
         if panel != Panel::Tools {
@@ -232,7 +252,7 @@ impl Viewer {
         });
         let mut body = Vec::new();
         if self.tools.explain && panel != Panel::Tools {
-            body.push(group().child(Note::new(p, "tool-info", explanation)));
+            body.push(group().child(note(p, "tool-info", explanation)));
         }
         if panel == Panel::Tools {
             let mut watch = group().child(
@@ -247,14 +267,20 @@ impl Viewer {
                     .child(info),
             );
             if self.tools.explain {
-                watch = watch.child(Note::new(p, "watch-info", explanation));
+                watch = watch.child(note(p, "watch-info", explanation));
             }
             body.push(watch);
             for (target, name, id, index) in [
                 (Panel::Bookmarks, t.bookmarks, "bookmarks", 57),
                 (Panel::Measure, t.measure, "measure", 58),
                 (Panel::Capture, t.capture, "capture", 59),
+                (Panel::Animation, t.animation, "motion", 100),
+                (Panel::Review, t.game_check, "review", 136),
+                (Panel::Explorer, t.explorer, "explorer", explorer::OPEN),
             ] {
+                if target == Panel::Animation && !self.has_motion() {
+                    continue;
+                }
                 body.push(
                     group().child(
                         Button::secondary(p, id, name)
@@ -271,8 +297,8 @@ impl Viewer {
                         .pt(px(sizes::SIDE_PAD_Y))
                         .border_t_1()
                         .border_color(p.border)
-                        .child(Note::new(p, "tools-file", label))
-                        .child(Mono::at(p, "tools-path".into(), scene.path.display().to_string()).color(p.text)),
+                        .child(note(p, "tools-file", label))
+                        .child(mono(p, "tools-path", scene.path.display().to_string()).color(p.text)),
                 );
             }
         } else {
@@ -281,6 +307,9 @@ impl Viewer {
                 Panel::Measure => self.measure_fields(p, t, lang, cx),
                 Panel::Capture => self.capture_fields(p, t, cx),
                 Panel::Bookmarks => self.book_fields(p, t, cx),
+                Panel::Animation => self.animation_fields(p, t, lang, cx),
+                Panel::Review => self.review_fields(p, t, lang, cx),
+                Panel::Explorer => self.explorer_fields(p, t, cx),
                 Panel::Tools => unreachable!(),
             });
         }
@@ -303,7 +332,7 @@ impl Viewer {
                 Message::Removed => t.book_removed,
                 Message::Capture(result) => capture_message(t, result),
             };
-            let status = group().child(Note::new(p, "tool-status", text));
+            let status = group().child(note(p, "tool-status", text));
             if panel == Panel::Bookmarks {
                 body.insert(0, status);
             } else {
@@ -314,7 +343,7 @@ impl Viewer {
             .id("tool-panel")
             .role(Role::Region)
             .aria_label(title)
-            .w(px(sizes::SIDE_PANEL_W))
+            .w(px(sizes::SIDE_PANEL_W + if panel == Panel::Review { sizes::FIELD_LABEL_W } else { 0. }))
             .h_full()
             .flex_none()
             .flex()
@@ -338,6 +367,114 @@ impl Viewer {
                     .track_scroll(&self.tools.scroll)
                     .children(body),
             )
+    }
+
+    fn explorer_fields(&self, p: Palette, t: &Text, cx: &Context<Self>) -> Vec<Div> {
+        let data = &self.explorer;
+        let scene = self.selected_scene();
+        let mut source = group();
+        if let Some(scene) = scene {
+            let name = if self.mode == Mode::Compare {
+                format!("{}: {}", self.selected_side().label(), file_name(&scene.path))
+            } else {
+                file_name(&scene.path)
+            };
+            source = source.child(mono(p, "original-name", name).color(p.text).truncate(true));
+        } else {
+            source = source.child(note(p, "no-original", t.choose_model));
+        }
+        source = source.child(
+            row().child(Icon::External.element(px(16.), p.weak)).child(
+                Button::secondary(p, "explorer-reveal", t.explorer_reveal)
+                    .focus(self.h(explorer::REVEAL))
+                    .disabled(scene.is_none() || data.revealing)
+                    .on_click(cx, |v, _, cx| v.reveal_file(cx)),
+            ),
+        );
+        if let Some((path, error)) = &data.reveal
+            && scene.is_some_and(|s| s.path == *path)
+        {
+            let reason = match error {
+                RevealError::Missing => t.explorer_missing,
+                RevealError::Shell => t.explorer_reveal_failed,
+            };
+            source = source.child(note(p, "reveal-failed", reason));
+        }
+
+        let state = data.state.as_ref();
+        let installed = state.is_some_and(|s| !s.installed.is_empty());
+        let conflict = state.is_some_and(|s| !s.conflicts.is_empty());
+        let enabled = supported_extensions(self.extensions.iter().map(String::as_str));
+        let mut menu = group().mt(px(sizes::GAP_Y)).pt(px(sizes::GAP_Y)).border_t_1().border_color(p.border).child(
+            row()
+                .justify_between()
+                .child(Title::sized(p, "explorer-menu", t.explorer_menu, typography::BODY.size))
+                .child(
+                    IconButton::new(p, "explorer-refresh", Icon::Refresh, t.explorer_refresh)
+                        .focus(self.h(explorer::REFRESH))
+                        .disabled(data.busy)
+                        .on_click(cx, |v, _, cx| v.explorer_action(None, cx)),
+                ),
+        );
+        if data.busy {
+            menu = menu.child(row().child(Spinner::new(p, "explorer-working", t.loading)).child(t.loading));
+        } else if let Some(state) = state {
+            let message = if state.moved {
+                t.explorer_moved
+            } else if data.applied == Some(ExplorerAction::Update) {
+                t.explorer_updated
+            } else if installed {
+                t.explorer_on
+            } else {
+                t.explorer_off
+            };
+            menu = menu.child(note(p, "explorer-state", message));
+            let formats = if installed { &state.installed } else { &enabled };
+            if !formats.is_empty() {
+                menu = menu.child(mono(p, "explorer-formats", formats.join(" ")).color(p.text));
+            }
+            if conflict {
+                menu = menu
+                    .child(note(p, "explorer-conflict", t.explorer_conflict))
+                    .child(mono(p, "explorer-foreign", state.conflicts.join(" ")).color(p.text));
+            }
+        }
+        if let Some(error) = &data.error {
+            let text = match error {
+                ShellError::Moved | ShellError::Conflict(_) | ShellError::NotInstalled | ShellError::Changed => {
+                    t.explorer_changed
+                }
+                ShellError::Readers | ShellError::InvalidExtension(_) => t.explorer_readers,
+                ShellError::InvalidExePath => t.explorer_exe,
+                ShellError::Registry(_) => t.explorer_failed,
+                ShellError::RollbackFailed => t.explorer_partial,
+            };
+            menu = menu.child(note(p, "explorer-error", text));
+        } else if enabled.is_empty() && !data.busy {
+            menu = menu.child(note(p, "explorer-no-formats", t.explorer_readers));
+        }
+        menu = menu.child(note(p, "explorer-account", t.explorer_user));
+        let (action, label) = if installed {
+            (ExplorerAction::Update, t.explorer_update)
+        } else {
+            (ExplorerAction::Install, t.explorer_install)
+        };
+        vec![
+            source,
+            menu,
+            group().child(
+                Button::secondary(p, "explorer-apply", label)
+                    .focus(self.h(explorer::APPLY))
+                    .disabled(state.is_none() || data.busy || conflict || enabled.is_empty())
+                    .on_click(cx, move |v, _, cx| v.explorer_action(Some(action), cx)),
+            ),
+            group().child(
+                Button::ghost(p, "explorer-remove", t.explorer_remove)
+                    .focus(self.h(explorer::REMOVE))
+                    .disabled(data.busy || !installed)
+                    .on_click(cx, |v, _, cx| v.explorer_action(Some(ExplorerAction::Remove), cx)),
+            ),
+        ]
     }
 
     fn measure_fields(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> Vec<Div> {
@@ -365,7 +502,7 @@ impl Viewer {
             ),
         );
         let Some(scene) = self.selected_scene() else {
-            body.push(group().child(Note::new(p, "measure-empty", t.choose_model)));
+            body.push(group().child(note(p, "measure-empty", t.choose_model)));
             return body;
         };
         if enabled {
@@ -376,7 +513,7 @@ impl Viewer {
                 None if self.tools.line.is_some_and(|l| l.last.is_none()) => t.measure_second,
                 None => t.measure_first,
             };
-            body.push(group().child(Note::new(p, "pick-hint", hint)));
+            body.push(group().child(note(p, "pick-hint", hint)));
         }
         if let Some(line) = self.tools.line
             && let Some(length) = line.length()
@@ -395,21 +532,21 @@ impl Viewer {
             .border_t_1()
             .border_color(p.border)
             .child(Title::sized(p, "dimensions", t.dimensions, typography::CARD_TITLE.size))
-            .child(Mono::at(p, "dimensions-file".into(), file_name(&scene.path)).color(p.weak));
+            .child(mono(p, "dimensions-file", file_name(&scene.path)).color(p.weak));
         match self.tools.dimensions.get(&scene.version).copied().unwrap_or(Dimensions::Reading) {
             Dimensions::Reading => bounds = bounds.child(Spinner::new(p, "dimensions-read", t.loading)),
-            Dimensions::Unsupported => bounds = bounds.child(Note::new(p, "dimensions-unsupported", t.no_geometry)),
-            Dimensions::Incomplete => bounds = bounds.child(Note::new(p, "dimensions-partial", t.partial_geometry)),
+            Dimensions::Unsupported => bounds = bounds.child(note(p, "dimensions-unsupported", t.no_geometry)),
+            Dimensions::Incomplete => bounds = bounds.child(note(p, "dimensions-partial", t.partial_geometry)),
             Dimensions::Size(size) => {
                 for (axis, x) in ["X", "Y", "Z"].into_iter().zip(size) {
                     bounds = bounds.child(
                         row()
                             .justify_between()
                             .child(axis)
-                            .child(Mono::at(p, format!("size-{axis}").into(), value(x, lang)).color(p.text)),
+                            .child(mono(p, format!("size-{axis}"), value(x, lang)).with_label(axis).color(p.text)),
                     );
                 }
-                bounds = bounds.child(Note::new(p, "model-units", t.units));
+                bounds = bounds.child(note(p, "model-units", t.units));
             }
         }
         body.push(bounds);
@@ -444,7 +581,7 @@ impl Viewer {
         if self.tools.capturing {
             body.push(row().child(Spinner::new(p, "capture-wait", t.capture_wait)).child(t.capture_wait));
         } else if self.scene.is_none() {
-            body.push(group().child(Note::new(p, "capture-empty", t.choose_model)));
+            body.push(group().child(note(p, "capture-empty", t.choose_model)));
         }
         body
     }
@@ -476,14 +613,14 @@ impl Viewer {
             {
                 body.push(
                     group()
-                        .child(Note::at(p, "book-confirm-name".into(), book.name.clone()))
-                        .child(Mono::at(p, "book-confirm-file".into(), book.path.display().to_string()).color(p.text)),
+                        .child(note(p, "book-confirm-name", book.name.clone()))
+                        .child(mono(p, "book-confirm-file", book.path.display().to_string()).color(p.text)),
                 );
             }
             if deleting {
-                body.push(group().child(Note::new(p, "remove-warning", t.remove_info)));
+                body.push(group().child(note(p, "remove-warning", t.remove_info)));
             } else {
-                body.push(group().child(Note::new(p, "name-label", t.book_name)).child(self.tools.name.clone()));
+                body.push(group().child(note(p, "name-label", t.book_name)).child(self.tools.name.clone()));
             }
             let confirm = if deleting {
                 Button::danger(p, "confirm-remove", t.confirm_remove)
@@ -525,7 +662,7 @@ impl Viewer {
         let page = self.tools.book_page.min(pages.saturating_sub(1));
         if books.is_empty() {
             let hint = if self.tools.books.is_empty() { t.book_empty } else { t.nothing_found };
-            body.push(group().child(Note::new(p, "empty-books", hint)));
+            body.push(group().child(note(p, "empty-books", hint)));
         }
         for (i, book) in books.iter().skip(page * tools::PAGE).take(tools::PAGE).enumerate() {
             let id = book.id;
@@ -546,13 +683,13 @@ impl Viewer {
                     .on_click(cx, move |v, w, cx| v.open_book(id, w, cx)),
                 )
                 .child(
-                    Mono::at(p, format!("book-file-{id}").into(), book.path.display().to_string())
+                    mono(p, format!("book-file-{id}"), book.path.display().to_string())
                         .color(p.weak)
                         .truncate(!selected),
                 );
             if selected {
                 if matches!(self.load, LoadState::Error(_)) && self.requested.as_ref() == Some(&book.path) {
-                    block = block.child(Note::new(p, "book-missing", t.book_missing));
+                    block = block.child(note(p, "book-missing", t.book_missing));
                 }
                 block = block.child(
                     row()
@@ -588,7 +725,13 @@ impl Viewer {
                             .disabled(page == 0)
                             .on_click(cx, move |v, w, cx| turn(v, page.saturating_sub(1), w, cx)),
                     )
-                    .child(format!("{} {} {pages}", page + 1, t.of))
+                    .child(
+                        div()
+                            .id("books-page")
+                            .role(Role::Label)
+                            .aria_value(format!("{} {} {pages}", page + 1, t.of))
+                            .child(format!("{} {} {pages}", page + 1, t.of)),
+                    )
                     .child(
                         IconButton::new(p, "next-books", Icon::ArrowRight, t.next_page)
                             .focus(self.h(77))

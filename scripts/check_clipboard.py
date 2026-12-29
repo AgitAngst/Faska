@@ -1,8 +1,9 @@
-"""Check a two-pixel test image in a separate process on a disposable Windows runner."""
+"""Check image and report data in a separate process on a disposable Windows runner."""
 
 import ctypes as c
 import os
 import struct
+import sys
 import zlib
 
 
@@ -33,6 +34,16 @@ def run():
     if not user.OpenClipboard(None):
         raise c.WinError(c.get_last_error())
     try:
+        if sys.argv[1:] == ["report"]:
+            report = get(13)  # CF_UNICODETEXT
+            expected = (
+                "warning\tbudget.triangles\tscene\t1001\ttriangles\tПревышен лимит.\r\n"
+                "passed\tclip.range\tclip[1]\t1.25\ts\tПоза β\0"
+            )
+            assert report.startswith(expected.encode("utf-16-le"))
+            print("Cross-process paste preserved Unicode report rows, values and units.")
+            return
+        assert sys.argv[1:] in ([], ["image"])
         png = get(user.RegisterClipboardFormatW("PNG"))
         dib = get(17)  # CF_DIBV5
     finally:

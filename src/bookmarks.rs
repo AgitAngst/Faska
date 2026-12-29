@@ -4,7 +4,7 @@
 //! Хранилище не кэширует состояние: каждое изменение заново читает файл под
 //! эксклюзивной блокировкой, поэтому конкурирующие экземпляры и процессы
 //! не теряют чужие правки. Запись — атомарная замена через временный файл
-//! (`bookmarks::atomic_file`, переиспользуется будущим избранным).
+//! (`bookmarks::atomic_file`, также используется избранным).
 
 #[path = "bookmarks/atomic_file.rs"]
 pub(crate) mod atomic_file;
@@ -13,7 +13,6 @@ use crate::camera::CamState;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -195,7 +194,7 @@ impl Store {
     /// из `mutate`.
     fn read_document(&self) -> Result<Document, Error> {
         let target = self.file_path();
-        let mut file = match File::open(&target) {
+        let mut file = match atomic_file::open_entry(&target, false) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(Document { next_id: 1, bookmarks: Vec::new() });

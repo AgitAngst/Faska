@@ -66,7 +66,7 @@ pub struct Face {
 }
 
 /// Разобранная модель. Координаты хранятся в f64 без округления исходных f32.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Mesh {
     vertices: Vec<[f64; 3]>,
     normals: Vec<[f64; 3]>,
@@ -76,6 +76,20 @@ pub struct Mesh {
     points: Vec<usize>,
     /// PLY без граней: габариты берутся по всем вершинам (облако точек).
     point_cloud: bool,
+    colors: Vec<[f64; 4]>,
+    face_colors: Vec<[f64; 4]>,
+    groups: Vec<Group>,
+    materials: Vec<String>,
+    face_materials: Vec<Option<usize>>,
+    libraries: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Group {
+    name: String,
+    face: usize,
+    line: usize,
+    point: usize,
 }
 
 impl Mesh {
@@ -177,21 +191,50 @@ pub fn dimensions(path: &Path) -> Result<[f64; 3], String> {
 
 /// Прочитать и разобрать модель по расширению пути.
 pub fn load(path: &Path) -> Result<Mesh, String> {
+    load_until(path, &|| false)
+}
+
+fn check(cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if cancelled() { Err("cancelled".into()) } else { Ok(()) }
+}
+
+fn load_until(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Mesh, String> {
     let format = Format::from_path(path)?;
+    let bytes = read_bytes(path, MAX_FILE_BYTES, cancelled)?;
+    parse_until(&bytes, format, cancelled)
+}
+
+pub(crate) fn read_bytes(path: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+    check(cancelled)?;
     let metadata =
         fs::metadata(path).map_err(|error| format!("meshes: cannot read \"{}\": {error}", path.display()))?;
-    if metadata.len() > MAX_FILE_BYTES as u64 {
-        return Err(format!("meshes: file is larger than the {} byte limit", MAX_FILE_BYTES));
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err(format!("meshes: invalid file or larger than the {limit} byte limit"));
     }
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|error| format!("meshes: cannot read \"{}\": {error}", path.display()))?;
-    parse(&bytes, format)
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut file = fs::File::open(path).map_err(|_| "meshes: open failed")?;
+    let mut buffer = [0u8; 65536];
+    loop {
+        check(cancelled)?;
+        let n = file.read(&mut buffer).map_err(|_| "meshes: read failed")?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len() + n > limit {
+            return Err("meshes: file exceeds size limit".into());
+        }
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+    Ok(bytes)
 }
 
 /// Разобрать байты указанного формата; полезно для уже сохранённой копии файла.
 pub fn parse(bytes: &[u8], format: Format) -> Result<Mesh, String> {
+    parse_until(bytes, format, &|| false)
+}
+
+fn parse_until(bytes: &[u8], format: Format, cancelled: &dyn Fn() -> bool) -> Result<Mesh, String> {
+    check(cancelled)?;
     if bytes.len() > MAX_FILE_BYTES {
         return Err(format!("meshes: input is larger than the {} byte limit", MAX_FILE_BYTES));
     }
@@ -199,9 +242,9 @@ pub fn parse(bytes: &[u8], format: Format) -> Result<Mesh, String> {
         return Err("meshes: empty input".to_string());
     }
     match format {
-        Format::Obj => parse_obj(bytes),
-        Format::Stl => parse_stl(bytes),
-        Format::Ply => parse_ply(bytes),
+        Format::Obj => parse_obj(bytes, cancelled),
+        Format::Stl => parse_stl(bytes, cancelled),
+        Format::Ply => ply::parse(bytes, cancelled),
     }
 }
 
@@ -222,18 +265,6 @@ fn push_limited<T>(vec: &mut Vec<T>, value: T, limit: usize, what: &str) -> Resu
     check_count(vec.len(), limit, what)?;
     vec.push(value);
     Ok(())
-}
-
-fn empty_mesh(
-    vertices: Vec<[f64; 3]>,
-    normals: Vec<[f64; 3]>,
-    uvs: Vec<[f64; 2]>,
-    faces: Vec<Face>,
-    lines: Vec<Vec<usize>>,
-    points: Vec<usize>,
-    point_cloud: bool,
-) -> Mesh {
-    Mesh { vertices, normals, uvs, faces, lines, points, point_cloud }
 }
 
 // ---------------- OBJ ----------------
@@ -283,7 +314,7 @@ fn obj_corner(token: &str, vertices: usize, uvs: usize, normals: usize) -> Resul
     Ok(RawCorner { vertex, uv, normal })
 }
 
-fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
+fn parse_obj(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Mesh, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "meshes: OBJ is not valid UTF-8".to_string())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
@@ -294,13 +325,22 @@ fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
     let mut raw_lines: Vec<Vec<RawCorner>> = Vec::new();
     let mut raw_points: Vec<RawCorner> = Vec::new();
     let mut corner_total: usize = 0;
+    let mut model = Mesh::default();
+    let mut material = None;
+    let mut material_ids = HashMap::<String, usize>::new();
+    let mut group = String::new();
+    let mut object = String::new();
 
     // Поддержка продолжения строки символом '\' в конце.
     let mut logical = String::new();
     let mut lines_iter = text.lines().peekable();
     while let Some(mut line) = lines_iter.next() {
+        check(cancelled)?;
         logical.clear();
         loop {
+            if logical.len().saturating_add(line.len()) > 1024 * 1024 {
+                return Err("meshes: OBJ line too long".into());
+            }
             let trimmed = line.trim_end();
             if let Some(prefix) = trimmed.strip_suffix('\\') {
                 logical.push_str(prefix);
@@ -312,6 +352,12 @@ fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
                 logical.push_str(line);
                 break;
             }
+        }
+        if logical.split_whitespace().next().is_some_and(|v| v.eq_ignore_ascii_case("mtllib")) {
+            for library in crate::resources::split_tokens(&logical).into_iter().skip(1) {
+                push_limited(&mut model.libraries, library, 4096, "OBJ libraries")?;
+            }
+            continue;
         }
         let mut tokens: Vec<&str> = Vec::new();
         for token in logical.split_whitespace() {
@@ -325,7 +371,7 @@ fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
         }
         match tokens[0] {
             "v" => {
-                if tokens.len() != 4 && tokens.len() != 5 {
+                if !matches!(tokens.len(), 4 | 5 | 7 | 8) {
                     return Err("meshes: OBJ vertex needs 3 coordinates and an optional w".into());
                 }
                 let mut coords = [0.0; 3];
@@ -334,6 +380,16 @@ fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
                 }
                 if tokens.len() == 5 {
                     parse_number(tokens[4], "OBJ vertex w")?;
+                }
+                if tokens.len() >= 7 || !model.colors.is_empty() {
+                    let mut color = [1.; 4];
+                    if tokens.len() >= 7 {
+                        for (c, t) in color.iter_mut().zip(&tokens[4..]) {
+                            *c = parse_number(t, "OBJ color")?;
+                        }
+                    }
+                    model.colors.resize(vertices.len(), [1.; 4]);
+                    model.colors.push(color);
                 }
                 push_limited(&mut vertices, coords, MAX_VERTICES, "OBJ vertices")?;
             }
@@ -360,7 +416,43 @@ fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
                 }
                 push_limited(&mut normals, coords, MAX_VERTICES, "OBJ normals")?;
             }
+            "o" | "g" => {
+                let name = tokens[1..].join(" ").chars().take(256).collect();
+                if tokens[0] == "o" {
+                    object = name;
+                    group.clear();
+                } else {
+                    group = name;
+                }
+            }
+            "usemtl" => {
+                let name = tokens[1..].join(" ");
+                material = if name.is_empty() || name == "off" {
+                    None
+                } else if let Some(&index) = material_ids.get(&name) {
+                    Some(index)
+                } else {
+                    let index = model.materials.len();
+                    check_count(index, 65536, "material names")?;
+                    material_ids.insert(name.clone(), index);
+                    model.materials.push(name);
+                    Some(index)
+                };
+            }
             "f" | "l" | "p" => {
+                let name = match (object.is_empty(), group.is_empty()) {
+                    (_, true) => object.clone(),
+                    (true, _) => group.clone(),
+                    _ => format!("{object} / {group}"),
+                };
+                if model.groups.last().is_none_or(|g| g.name != name) {
+                    push_limited(
+                        &mut model.groups,
+                        Group { name, face: raw_faces.len(), line: raw_lines.len(), point: raw_points.len() },
+                        crate::asset::MAX_NODES,
+                        "OBJ groups",
+                    )?;
+                }
                 let minimum = match tokens[0] {
                     "f" => 3,
                     "l" => 2,
@@ -378,7 +470,10 @@ fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
                     .filter(|value| *value <= MAX_CORNERS)
                     .ok_or_else(|| format!("meshes: too many OBJ corners (limit {MAX_CORNERS})"))?;
                 match tokens[0] {
-                    "f" => push_limited(&mut raw_faces, corners, MAX_FACES, "OBJ faces")?,
+                    "f" => {
+                        push_limited(&mut raw_faces, corners, MAX_FACES, "OBJ faces")?;
+                        model.face_materials.push(material);
+                    }
                     "l" => push_limited(&mut raw_lines, corners, MAX_LINES, "OBJ lines")?,
                     _ => {
                         for corner in corners {
@@ -387,7 +482,6 @@ fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
                     }
                 }
             }
-            // Группы, материалы и прочие записи на геометрию не влияют.
             _ => {}
         }
     }
@@ -411,6 +505,7 @@ fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
 
     let mut faces = Vec::with_capacity(raw_faces.len());
     for raw_face in raw_faces {
+        check(cancelled)?;
         let mut corners = Vec::with_capacity(raw_face.len());
         for raw in raw_face {
             corners.push(finalize(raw, vertices.len(), uvs.len(), normals.len())?);
@@ -419,6 +514,7 @@ fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
     }
     let mut lines = Vec::with_capacity(raw_lines.len());
     for raw_line in raw_lines {
+        check(cancelled)?;
         let mut indices = Vec::with_capacity(raw_line.len());
         for raw in raw_line {
             indices.push(finalize(raw, vertices.len(), uvs.len(), normals.len())?.vertex);
@@ -427,17 +523,18 @@ fn parse_obj(bytes: &[u8]) -> Result<Mesh, String> {
     }
     let mut points = Vec::with_capacity(raw_points.len());
     for raw in raw_points {
+        check(cancelled)?;
         points.push(finalize(raw, vertices.len(), uvs.len(), normals.len())?.vertex);
     }
 
-    Ok(empty_mesh(vertices, normals, uvs, faces, lines, points, false))
+    Ok(Mesh { vertices, normals, uvs, faces, lines, points, ..model })
 }
 
 // ---------------- STL ----------------
 
 struct StlBuilder {
     vertices: Vec<[f64; 3]>,
-    by_bits: HashMap<(u32, u32, u32), usize>,
+    by_bits: HashMap<[u64; 3], usize>,
     normals: Vec<[f64; 3]>,
     faces: Vec<Face>,
 }
@@ -448,7 +545,7 @@ impl StlBuilder {
     }
 
     fn vertex(&mut self, coords: [f64; 3]) -> Result<usize, String> {
-        let key = ((coords[0] as f32).to_bits(), (coords[1] as f32).to_bits(), (coords[2] as f32).to_bits());
+        let key = coords.map(|v| if v == 0. { 0 } else { v.to_bits() });
         if let Some(index) = self.by_bits.get(&key) {
             return Ok(*index);
         }
@@ -476,7 +573,7 @@ impl StlBuilder {
         if self.faces.is_empty() {
             return Err("meshes: STL contains no facets".to_string());
         }
-        Ok(empty_mesh(self.vertices, self.normals, Vec::new(), self.faces, Vec::new(), Vec::new(), false))
+        Ok(Mesh { vertices: self.vertices, normals: self.normals, faces: self.faces, ..Mesh::default() })
     }
 }
 
@@ -485,12 +582,15 @@ fn stl_f32(bytes: &[u8], offset: usize, what: &str) -> Result<f64, String> {
     finite(f32::from_bits(raw) as f64, what)
 }
 
-fn parse_stl_binary(bytes: &[u8], count: usize) -> Result<Mesh, String> {
+fn parse_stl_binary(bytes: &[u8], count: usize, cancelled: &dyn Fn() -> bool) -> Result<Mesh, String> {
     if count > MAX_FACES {
         return Err(format!("meshes: too many STL facets (limit {MAX_FACES})"));
     }
     let mut builder = StlBuilder::new();
     for facet in 0..count {
+        if facet % 4096 == 0 {
+            check(cancelled)?;
+        }
         let base = 84 + facet * 50;
         let mut normal = [0.0; 3];
         for (axis, value) in normal.iter_mut().enumerate() {
@@ -507,57 +607,50 @@ fn parse_stl_binary(bytes: &[u8], count: usize) -> Result<Mesh, String> {
     builder.finish()
 }
 
-fn parse_stl_ascii(bytes: &[u8]) -> Result<Mesh, String> {
+fn parse_stl_ascii(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Mesh, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "meshes: STL is not valid UTF-8".to_string())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    let mut pos = 0usize;
-    fn next_token<'a>(tokens: &[&'a str], pos: &mut usize) -> Result<&'a str, String> {
-        let token = tokens.get(*pos).copied().ok_or_else(|| "meshes: STL ends unexpectedly".to_string())?;
-        *pos += 1;
-        Ok(token)
+    let mut tokens = text.split_whitespace().peekable();
+    if tokens.next() != Some("solid") {
+        return Err("meshes: ASCII STL must start with solid".into());
     }
-    let next = next_token;
-    // Имя после solid/end-sold пропускается до следующего ключевого слова.
-    if next(&tokens, &mut pos)? != "solid" {
-        return Err("meshes: ASCII STL must start with \"solid\"".to_string());
+    while tokens.peek().is_some_and(|s| !matches!(*s, "facet" | "endsolid")) {
+        tokens.next();
     }
-    while pos < tokens.len() && tokens[pos] != "facet" && tokens[pos] != "endsolid" {
-        pos += 1;
-    }
-
+    let mut next = || tokens.next().ok_or_else(|| "meshes: STL ends unexpectedly".to_string());
     let mut builder = StlBuilder::new();
     loop {
-        let keyword = next(&tokens, &mut pos)?;
+        check(cancelled)?;
+        let keyword = next()?;
         if keyword == "endsolid" {
             break;
         }
         if keyword != "facet" {
             return Err(format!("meshes: expected STL \"facet\", found \"{keyword}\""));
         }
-        if next(&tokens, &mut pos)? != "normal" {
+        if next()? != "normal" {
             return Err("meshes: STL facet must start with a normal".to_string());
         }
         let mut normal = [0.0; 3];
         for value in &mut normal {
-            *value = parse_number(next(&tokens, &mut pos)?, "STL normal component")?;
+            *value = parse_number(next()?, "STL normal component")?;
         }
-        if next(&tokens, &mut pos)? != "outer" || next(&tokens, &mut pos)? != "loop" {
+        if next()? != "outer" || next()? != "loop" {
             return Err("meshes: STL facet is missing \"outer loop\"".to_string());
         }
         let mut corners = [[0.0; 3]; 3];
         for coords in &mut corners {
-            if next(&tokens, &mut pos)? != "vertex" {
+            if next()? != "vertex" {
                 return Err("meshes: STL facet must contain exactly three vertices".into());
             }
             for value in coords {
-                *value = parse_number(next(&tokens, &mut pos)?, "STL vertex coordinate")?;
+                *value = parse_number(next()?, "STL vertex coordinate")?;
             }
         }
-        if next(&tokens, &mut pos)? != "endloop" {
+        if next()? != "endloop" {
             return Err("meshes: STL facet must contain exactly three vertices".into());
         }
-        if next(&tokens, &mut pos)? != "endfacet" {
+        if next()? != "endfacet" {
             return Err("meshes: STL facet is missing \"endfacet\"".to_string());
         }
         builder.facet(normal, corners)?;
@@ -565,12 +658,12 @@ fn parse_stl_ascii(bytes: &[u8]) -> Result<Mesh, String> {
     builder.finish()
 }
 
-fn parse_stl(bytes: &[u8]) -> Result<Mesh, String> {
+fn parse_stl(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Mesh, String> {
     if bytes.len() >= 84 {
         let count = u32::from_le_bytes(bytes[80..84].try_into().expect("four byte slice")) as usize;
         let expected = count.checked_mul(50).and_then(|value| value.checked_add(84));
         if expected == Some(bytes.len()) {
-            return parse_stl_binary(bytes, count);
+            return parse_stl_binary(bytes, count, cancelled);
         }
     }
     let trimmed = strip_bom(bytes);
@@ -579,7 +672,7 @@ fn parse_stl(bytes: &[u8]) -> Result<Mesh, String> {
         if bytes.contains(&0) {
             return Err("meshes: binary STL length does not match its triangle count".into());
         }
-        return parse_stl_ascii(bytes);
+        return parse_stl_ascii(bytes, cancelled);
     }
     Err("meshes: STL length does not match its binary triangle count".to_string())
 }
@@ -687,6 +780,9 @@ fn parse_ply_header(bytes: &[u8]) -> Result<PlyHeader, String> {
             .position(|byte| *byte == b'\n')
             .map(|offset| *pos + offset)
             .ok_or_else(|| "meshes: PLY header line is not terminated".to_string())?;
+        if end > 1024 * 1024 || end - *pos > 65536 {
+            return Err("meshes: PLY header too large".into());
+        }
         let line = std::str::from_utf8(&bytes[*pos..end])
             .map_err(|_| "meshes: PLY header is not valid UTF-8".to_string())?
             .trim_end_matches('\r');
@@ -726,6 +822,7 @@ fn parse_ply_header(bytes: &[u8]) -> Result<PlyHeader, String> {
                 let count: u64 =
                     tokens[2].parse().map_err(|_| format!("meshes: invalid PLY element count \"{}\"", tokens[2]))?;
                 let count = usize::try_from(count).map_err(|_| "meshes: PLY element count overflow".to_string())?;
+                check_count(elements.len(), 1024, "PLY elements")?;
                 elements.push(PlyElement { name: tokens[1].to_string(), count, properties: Vec::new() });
             }
             "property" => {
@@ -749,7 +846,7 @@ fn parse_ply_header(bytes: &[u8]) -> Result<PlyHeader, String> {
                 if element.properties.iter().any(|existing| existing.name() == property.name()) {
                     return Err(format!("meshes: duplicate PLY property \"{}\"", property.name()));
                 }
-                element.properties.push(property);
+                push_limited(&mut element.properties, property, 1024, "PLY properties")?;
             }
             other => return Err(format!("meshes: unsupported PLY header line \"{other}\"")),
         }
@@ -816,15 +913,17 @@ fn validate_ply_header(header: &PlyHeader) -> Result<(), String> {
     }
     let st = ply_name_present(vertex, "s") || ply_name_present(vertex, "t");
     let uv = ply_name_present(vertex, "u") || ply_name_present(vertex, "v");
-    if st && uv {
+    let texture = ply_name_present(vertex, "texture_u") || ply_name_present(vertex, "texture_v");
+    if [st, uv, texture].into_iter().filter(|v| *v).count() > 1 {
         return Err("meshes: PLY vertex has both (s,t) and (u,v) coordinates".to_string());
     }
     if (ply_name_present(vertex, "s") != ply_name_present(vertex, "t"))
         || (ply_name_present(vertex, "u") != ply_name_present(vertex, "v"))
+        || (ply_name_present(vertex, "texture_u") != ply_name_present(vertex, "texture_v"))
     {
         return Err("meshes: PLY texture coordinates need both components".to_string());
     }
-    for name in ["nx", "ny", "nz", "s", "t", "u", "v"] {
+    for name in ["nx", "ny", "nz", "s", "t", "u", "v", "texture_u", "texture_v"] {
         if let Some(property) = vertex.properties.iter().find(|property| property.name() == name)
             && !matches!(property, PlyProperty::Scalar { .. })
         {
@@ -854,197 +953,23 @@ fn validate_ply_header(header: &PlyHeader) -> Result<(), String> {
     Ok(())
 }
 
-struct PlyCapture {
-    vertices: Vec<[f64; 3]>,
-    normals: Vec<[f64; 3]>,
-    uvs: Vec<[f64; 2]>,
-    raw_faces: Vec<Vec<i128>>,
-    has_normals: bool,
-    has_uvs: bool,
-}
-
-impl PlyCapture {
-    fn new(header: &PlyHeader) -> Self {
-        let vertex = ply_element(header, "vertex").expect("checked");
-        Self {
-            vertices: Vec::with_capacity(ply_element(header, "vertex").map_or(0, |e| e.count)),
-            normals: Vec::new(),
-            uvs: Vec::new(),
-            raw_faces: Vec::new(),
-            has_normals: ply_name_present(vertex, "nx"),
-            has_uvs: ply_name_present(vertex, "s") || ply_name_present(vertex, "u"),
-        }
-    }
-
-    fn finish(self, header: &PlyHeader) -> Result<Mesh, String> {
-        if self.vertices.is_empty() {
-            return Err("meshes: PLY vertex element is empty".to_string());
-        }
-        let face_element = ply_element(header, "face");
-        let corner_total: usize = self.raw_faces.iter().map(Vec::len).sum();
-        if corner_total > MAX_CORNERS {
-            return Err(format!("meshes: too many PLY corners (limit {MAX_CORNERS})"));
-        }
-        let mut faces = Vec::with_capacity(self.raw_faces.len());
-        for raw_face in self.raw_faces {
-            if raw_face.len() < 3 {
-                return Err("meshes: PLY face needs at least three vertex indices".to_string());
-            }
-            let mut corners = Vec::with_capacity(raw_face.len());
-            for raw in raw_face {
-                if raw < 0 || raw as usize >= self.vertices.len() {
-                    return Err("meshes: PLY face vertex index is out of range".to_string());
-                }
-                let index = raw as usize;
-                corners.push(Corner {
-                    vertex: index,
-                    uv: self.has_uvs.then_some(index),
-                    normal: self.has_normals.then_some(index),
-                });
-            }
-            faces.push(Face { corners });
-        }
-        let point_cloud = face_element.is_none_or(|element| element.count == 0);
-        Ok(empty_mesh(self.vertices, self.normals, self.uvs, faces, Vec::new(), Vec::new(), point_cloud))
-    }
-}
-
 fn ply_ascii_scalar(token: &str, ty: PlyType) -> Result<PlyScalar, String> {
     if ty.is_float() {
         Ok(PlyScalar::Float(parse_number(token, "PLY value")?))
     } else if ty.is_unsigned() {
         let value: u64 = token.parse().map_err(|_| format!("meshes: invalid unsigned PLY value \"{token}\""))?;
+        if value >= 1u64 << (ty.size() * 8) {
+            return Err("meshes: PLY value out of range".into());
+        }
         Ok(PlyScalar::Int(value as i128))
     } else {
         let value: i64 = token.parse().map_err(|_| format!("meshes: invalid signed PLY value \"{token}\""))?;
+        let bound = 1i64 << (ty.size() * 8 - 1);
+        if !(-bound..bound).contains(&value) {
+            return Err("meshes: PLY value out of range".into());
+        }
         Ok(PlyScalar::Int(value as i128))
     }
-}
-
-fn parse_ply_ascii(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, String> {
-    let body = std::str::from_utf8(&bytes[header.body_offset..])
-        .map_err(|_| "meshes: ASCII PLY body is not valid UTF-8".to_string())?;
-    let tokens: Vec<&str> = body.split_whitespace().collect();
-    let mut pos = 0usize;
-    let mut capture = PlyCapture::new(header);
-    let mut corner_total = 0usize;
-
-    for element in &header.elements {
-        for _ in 0..element.count {
-            let mut vertex = [None; 3];
-            let mut normal = [None; 3];
-            let mut uv = [None; 2];
-            let mut face_indices: Option<Vec<i128>> = None;
-            for property in &element.properties {
-                match property {
-                    PlyProperty::Scalar { ty, name } => {
-                        let token = tokens
-                            .get(pos)
-                            .copied()
-                            .ok_or_else(|| "meshes: ASCII PLY body ends unexpectedly".to_string())?;
-                        pos += 1;
-                        let value = ply_ascii_scalar(token, *ty)?;
-                        if element.name == "vertex" {
-                            match name.as_str() {
-                                "x" => vertex[0] = Some(value.as_f64()),
-                                "y" => vertex[1] = Some(value.as_f64()),
-                                "z" => vertex[2] = Some(value.as_f64()),
-                                "nx" => normal[0] = Some(value.as_f64()),
-                                "ny" => normal[1] = Some(value.as_f64()),
-                                "nz" => normal[2] = Some(value.as_f64()),
-                                "s" | "u" => uv[0] = Some(value.as_f64()),
-                                "t" | "v" => uv[1] = Some(value.as_f64()),
-                                _ => {}
-                            }
-                        }
-                    }
-                    PlyProperty::List { count_ty, item_ty, name } => {
-                        let token = tokens
-                            .get(pos)
-                            .copied()
-                            .ok_or_else(|| "meshes: ASCII PLY body ends unexpectedly".to_string())?;
-                        pos += 1;
-                        let count_value = ply_ascii_scalar(token, *count_ty)?;
-                        let PlyScalar::Int(count) = count_value else {
-                            return Err("meshes: PLY list count must be an integer".into());
-                        };
-                        if count < 0 {
-                            return Err("meshes: PLY list count is negative".to_string());
-                        }
-                        let count =
-                            usize::try_from(count).map_err(|_| "meshes: PLY list count overflow".to_string())?;
-                        if count > tokens.len() - pos {
-                            return Err("meshes: ASCII PLY list exceeds the remaining body".into());
-                        }
-                        let is_face_indices = element.name == "face"
-                            && matches!(
-                                name.as_str(),
-                                "vertex_indices" | "vertex_index" | "vertexindexes" | "vertexindex"
-                            );
-                        if is_face_indices {
-                            corner_total = corner_total
-                                .checked_add(count)
-                                .filter(|value| *value <= MAX_CORNERS)
-                                .ok_or_else(|| format!("meshes: too many PLY corners (limit {MAX_CORNERS})"))?;
-                            face_indices = Some(Vec::with_capacity(count));
-                        }
-                        for _ in 0..count {
-                            let item = ply_ascii_scalar(tokens[pos], *item_ty)?;
-                            pos += 1;
-                            if is_face_indices {
-                                let PlyScalar::Int(index) = item else {
-                                    return Err("meshes: PLY face indices must be integers".into());
-                                };
-                                face_indices.as_mut().expect("face indices started above").push(index);
-                            }
-                        }
-                    }
-                }
-            }
-            if element.name == "vertex" {
-                let coords = [
-                    vertex[0].ok_or_else(|| "meshes: PLY vertex is missing x".to_string())?,
-                    vertex[1].ok_or_else(|| "meshes: PLY vertex is missing y".to_string())?,
-                    vertex[2].ok_or_else(|| "meshes: PLY vertex is missing z".to_string())?,
-                ];
-                for value in coords {
-                    finite(value, "PLY vertex coordinate")?;
-                }
-                capture.vertices.push(coords);
-                if capture.has_normals {
-                    let values = [
-                        normal[0].ok_or_else(|| "meshes: PLY vertex is missing nx".to_string())?,
-                        normal[1].ok_or_else(|| "meshes: PLY vertex is missing ny".to_string())?,
-                        normal[2].ok_or_else(|| "meshes: PLY vertex is missing nz".to_string())?,
-                    ];
-                    for value in values {
-                        finite(value, "PLY normal component")?;
-                    }
-                    capture.normals.push(values);
-                }
-                if capture.has_uvs {
-                    let values = [
-                        uv[0].ok_or_else(|| "meshes: PLY vertex is missing a U coordinate".to_string())?,
-                        uv[1].ok_or_else(|| "meshes: PLY vertex is missing a V coordinate".to_string())?,
-                    ];
-                    for value in values {
-                        finite(value, "PLY texture coordinate")?;
-                    }
-                    capture.uvs.push(values);
-                }
-            } else if element.name == "face" {
-                if let Some(indices) = face_indices {
-                    capture.raw_faces.push(indices);
-                } else if element.count > 0 {
-                    return Err("meshes: PLY face element has no vertex_indices property".into());
-                }
-            }
-        }
-    }
-    if pos != tokens.len() {
-        return Err("meshes: ASCII PLY body has trailing values".to_string());
-    }
-    capture.finish(header)
 }
 
 fn ply_binary_scalar(bytes: &[u8], pos: &mut usize, ty: PlyType, little: bool) -> Result<PlyScalar, String> {
@@ -1087,130 +1012,9 @@ fn ply_binary_scalar(bytes: &[u8], pos: &mut usize, ty: PlyType, little: bool) -
     })
 }
 
-fn parse_ply_binary(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, String> {
-    let little = header.encoding == PlyEncoding::BinaryLittle;
-    let mut pos = header.body_offset;
-    let mut capture = PlyCapture::new(header);
-    let mut corner_total = 0usize;
-
-    for element in &header.elements {
-        for _ in 0..element.count {
-            let mut vertex = [None; 3];
-            let mut normal = [None; 3];
-            let mut uv = [None; 2];
-            let mut face_indices: Option<Vec<i128>> = None;
-            for property in &element.properties {
-                match property {
-                    PlyProperty::Scalar { ty, name } => {
-                        let value = ply_binary_scalar(bytes, &mut pos, *ty, little)?;
-                        if element.name == "vertex" {
-                            match name.as_str() {
-                                "x" => vertex[0] = Some(value.as_f64()),
-                                "y" => vertex[1] = Some(value.as_f64()),
-                                "z" => vertex[2] = Some(value.as_f64()),
-                                "nx" => normal[0] = Some(value.as_f64()),
-                                "ny" => normal[1] = Some(value.as_f64()),
-                                "nz" => normal[2] = Some(value.as_f64()),
-                                "s" | "u" => uv[0] = Some(value.as_f64()),
-                                "t" | "v" => uv[1] = Some(value.as_f64()),
-                                _ => {}
-                            }
-                        }
-                    }
-                    PlyProperty::List { count_ty, item_ty, name } => {
-                        let count_value = ply_binary_scalar(bytes, &mut pos, *count_ty, little)?;
-                        let PlyScalar::Int(count) = count_value else {
-                            return Err("meshes: PLY list count must be an integer".into());
-                        };
-                        if count < 0 {
-                            return Err("meshes: PLY list count is negative".to_string());
-                        }
-                        let count =
-                            usize::try_from(count).map_err(|_| "meshes: PLY list count overflow".to_string())?;
-                        let needed = count
-                            .checked_mul(item_ty.size())
-                            .ok_or_else(|| "meshes: PLY list size overflow".to_string())?;
-                        if needed > bytes.len() - pos {
-                            return Err("meshes: binary PLY list exceeds the remaining body".into());
-                        }
-                        let is_face_indices = element.name == "face"
-                            && matches!(
-                                name.as_str(),
-                                "vertex_indices" | "vertex_index" | "vertexindexes" | "vertexindex"
-                            );
-                        if is_face_indices {
-                            corner_total = corner_total
-                                .checked_add(count)
-                                .filter(|value| *value <= MAX_CORNERS)
-                                .ok_or_else(|| format!("meshes: too many PLY corners (limit {MAX_CORNERS})"))?;
-                            face_indices = Some(Vec::with_capacity(count));
-                        }
-                        for _ in 0..count {
-                            let item = ply_binary_scalar(bytes, &mut pos, *item_ty, little)?;
-                            if is_face_indices {
-                                let PlyScalar::Int(index) = item else {
-                                    return Err("meshes: PLY face indices must be integers".into());
-                                };
-                                face_indices.as_mut().expect("face indices started above").push(index);
-                            }
-                        }
-                    }
-                }
-            }
-            if element.name == "vertex" {
-                let coords = [
-                    vertex[0].ok_or_else(|| "meshes: PLY vertex is missing x".to_string())?,
-                    vertex[1].ok_or_else(|| "meshes: PLY vertex is missing y".to_string())?,
-                    vertex[2].ok_or_else(|| "meshes: PLY vertex is missing z".to_string())?,
-                ];
-                for value in coords {
-                    finite(value, "PLY vertex coordinate")?;
-                }
-                capture.vertices.push(coords);
-                if capture.has_normals {
-                    let values = [
-                        normal[0].ok_or_else(|| "meshes: PLY vertex is missing nx".to_string())?,
-                        normal[1].ok_or_else(|| "meshes: PLY vertex is missing ny".to_string())?,
-                        normal[2].ok_or_else(|| "meshes: PLY vertex is missing nz".to_string())?,
-                    ];
-                    for value in values {
-                        finite(value, "PLY normal component")?;
-                    }
-                    capture.normals.push(values);
-                }
-                if capture.has_uvs {
-                    let values = [
-                        uv[0].ok_or_else(|| "meshes: PLY vertex is missing a U coordinate".to_string())?,
-                        uv[1].ok_or_else(|| "meshes: PLY vertex is missing a V coordinate".to_string())?,
-                    ];
-                    for value in values {
-                        finite(value, "PLY texture coordinate")?;
-                    }
-                    capture.uvs.push(values);
-                }
-            } else if element.name == "face" {
-                if let Some(indices) = face_indices {
-                    capture.raw_faces.push(indices);
-                } else if element.count > 0 {
-                    return Err("meshes: PLY face element has no vertex_indices property".into());
-                }
-            }
-        }
-    }
-    if pos != bytes.len() {
-        return Err("meshes: binary PLY body has trailing bytes".to_string());
-    }
-    capture.finish(header)
-}
-
-fn parse_ply(bytes: &[u8]) -> Result<Mesh, String> {
-    let header = parse_ply_header(bytes)?;
-    validate_ply_header(&header)?;
-    match header.encoding {
-        PlyEncoding::Ascii => parse_ply_ascii(bytes, &header),
-        PlyEncoding::BinaryLittle | PlyEncoding::BinaryBig => parse_ply_binary(bytes, &header),
-    }
-}
+mod game;
+mod ply;
+pub use game::read;
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,6 @@
 [package]
 name = "faska"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 description = "A fast, read-only 3D model viewer for Windows with a pinned camera, folder thumbnails and material inspection."
@@ -13,6 +13,7 @@ publish = false
 base64 = "=0.23.1"
 imagesize = "=0.15.0"
 serde_json = "=1.0.157"
+ufbx = "=0.11.8"
 
 [target.'cfg(windows)'.dependencies]
 anvil-gpui = { git = "https://github.com/AgitAngst/Anvil", tag = "gpui-kit-v0.2.0" }
