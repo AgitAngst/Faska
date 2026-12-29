@@ -5,13 +5,16 @@ mod view;
 
 use crate::camera::{CamState, Gesture, History, V3, standard_view};
 use crate::files;
+use crate::thumbs::{MAX_THUMBS, ThumbService};
 use crate::worker::{Cmd, Evt, InputEvent, LoadError, MouseButton, Request, Scene, WorkerHandle};
 use anvil_gpui::a11y::tab_stop_handle;
 use anvil_gpui::gpui::prelude::*;
-use anvil_gpui::gpui::{Bounds, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels, Subscription, Window};
-use anvil_gpui::{DialogState, KitSettings, install_key_guard};
+use anvil_gpui::gpui::{
+    Bounds, ElementId, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels, Rgba, Subscription, Window,
+};
+use anvil_gpui::{DialogState, KitSettings, Lang, RasterIcon, TextInput, install_key_guard};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -23,6 +26,12 @@ enum LoadState {
     Ready,
     Loading,
     Error(LoadError),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    View,
+    Folder,
 }
 
 #[derive(Clone, Copy)]
@@ -48,6 +57,20 @@ pub struct Viewer {
     extensions: Arc<HashSet<String>>,
     folder: Option<PathBuf>,
     siblings: Vec<PathBuf>,
+    folder_entries: Vec<files::Entry>,
+    mode: Mode,
+    ribbon: bool,
+    query: String,
+    folder_sel: usize,
+    thumbs: HashMap<PathBuf, RasterIcon>,
+    thumb_failed: HashSet<PathBuf>,
+    thumb_pending: HashSet<PathBuf>,
+    thumb_generation: u64,
+    thumb_bg: [f64; 3],
+    thumb_service: Option<ThumbService>,
+    search: Entity<TextInput>,
+    search_focus: FocusHandle,
+    search_applied: Option<(Lang, Rgba, Rgba, Rgba)>,
     scene: Option<Scene>,
     requested: Option<PathBuf>,
     load: LoadState,
@@ -78,6 +101,35 @@ impl Viewer {
     ) -> Self {
         let inbox = worker.take_events().expect("render events");
         let help = DialogState::new();
+        let settings0 = KitSettings::of(cx);
+        let palette0 = settings0.palette(window);
+        let text0 = text::get(settings0.language);
+        let search_focus = tab_stop_handle(cx);
+        let this_weak = cx.weak_entity();
+        let search = cx.new(|_cx| {
+            TextInput::search(palette0, text0.search, text0.search_ph, text0.clear_search, search_focus.clone())
+                .element_id(ElementId::from("folder-search"))
+                .shortcut(&["Ctrl", "K"])
+                .on_change({
+                    let weak = this_weak.clone();
+                    move |value, _window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.query = value.to_owned();
+                            view.reset_folder_selection();
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_submit({
+                    let weak = this_weak.clone();
+                    move |value, _window, cx| {
+                        let _ = weak.update_in(cx, |view, window, cx| {
+                            view.query = value.to_owned();
+                            view.open_first_filtered(window, cx);
+                        });
+                    }
+                })
+        });
         let mut view = Self {
             worker,
             closing: false,
@@ -86,6 +138,20 @@ impl Viewer {
             extensions: Arc::default(),
             folder: None,
             siblings: Vec::new(),
+            folder_entries: Vec::new(),
+            mode: Mode::View,
+            ribbon: true,
+            query: String::new(),
+            folder_sel: 0,
+            thumbs: HashMap::new(),
+            thumb_failed: HashSet::new(),
+            thumb_pending: HashSet::new(),
+            thumb_generation: 0,
+            thumb_bg: [0.93, 0.94, 0.96],
+            thumb_service: None,
+            search,
+            search_focus,
+            search_applied: None,
             scene: None,
             requested: None,
             load: LoadState::Ready,
@@ -113,6 +179,12 @@ impl Viewer {
                     return true;
                 }
                 view.closing = true;
+                // Поток миниатюр держит отправителя событий: без остановки
+                // канал не отключится и окно не закроется.
+                if let Some(service) = &view.thumb_service {
+                    service.request_stop();
+                }
+                view.worker.release_event_sender();
                 view.worker.send(Cmd::Shutdown);
                 cx.notify();
                 // Владелец окна нужен до освобождения контекста. Дождёмся
@@ -135,7 +207,8 @@ impl Viewer {
     }
 
     fn can_navigate(&self) -> bool {
-        self.scene.is_some()
+        self.mode == Mode::View
+            && self.scene.is_some()
             && self.load != LoadState::Loading
             && !self.help.is_open()
             && !self.selecting
@@ -151,7 +224,9 @@ impl Viewer {
     }
 
     fn update_visibility(&self) {
-        self.worker.send(Cmd::SetVisible(!self.help.is_open() && !self.selecting && self.fatal.is_none()));
+        self.worker.send(Cmd::SetVisible(
+            self.mode == Mode::View && !self.help.is_open() && !self.selecting && self.fatal.is_none(),
+        ));
     }
 
     /// Перечисление файлов оставляем фоновому исполнителю. При листании
@@ -164,14 +239,18 @@ impl Viewer {
         let folder = dir.to_owned();
         self.folder = Some(folder.clone());
         self.siblings.clear();
+        self.folder_entries.clear();
         let exts = self.extensions.clone();
         let path = path.to_owned();
-        let task = cx.background_executor().spawn(async move { files::siblings(&path, &exts) });
+        let task = cx.background_executor().spawn(async move { files::entries(&path, &exts) });
         cx.spawn(async move |this, cx| {
             let list = task.await;
             let _ = this.update(cx, move |view, cx| {
                 if view.folder.as_ref() == Some(&folder) {
-                    view.siblings = list;
+                    view.siblings = list.iter().map(|e| e.path.clone()).collect();
+                    view.folder_entries = list;
+                    view.reset_folder_selection();
+                    view.queue_thumbnails();
                     cx.notify();
                 }
             });
@@ -184,8 +263,10 @@ impl Viewer {
             return;
         }
         self.folder = None;
+        self.mode = Mode::View;
         window.focus(&self.focus[view::VIEWPORT], cx);
         self.request_load(path, cx);
+        self.update_visibility();
     }
 
     fn request_load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -214,6 +295,139 @@ impl Viewer {
         {
             self.request_load(next, cx);
         }
+    }
+
+    /// Путь показанной (или загружаемой) модели — общая отметка папки и ленты.
+    pub(super) fn active_path(&self) -> Option<&Path> {
+        self.scene.as_ref().map(|s| s.path.as_path()).or(self.requested.as_deref())
+    }
+
+    pub(super) fn filtered_entries(&self) -> Vec<files::Entry> {
+        self.folder_entries.iter().filter(|e| files::matches_query(&e.path, &self.query)).cloned().collect()
+    }
+
+    fn reset_folder_selection(&mut self) {
+        let list = self.filtered_entries();
+        let active = self.active_path().map(|p| p.to_owned());
+        self.folder_sel = active.and_then(|a| list.iter().position(|e| e.path == a)).unwrap_or(0);
+    }
+
+    fn folder_selected(&self) -> Option<PathBuf> {
+        let list = self.filtered_entries();
+        if list.is_empty() {
+            return None;
+        }
+        Some(list[self.folder_sel.min(list.len() - 1)].path.clone())
+    }
+
+    pub(super) fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == mode || self.closing {
+            return;
+        }
+        self.invalidate_navigation();
+        self.mode = mode;
+        match mode {
+            Mode::Folder => {
+                self.reset_folder_selection();
+                self.queue_thumbnails();
+                window.focus(&self.search_focus, cx);
+            }
+            Mode::View => window.focus(&self.focus[view::VIEWPORT], cx),
+        }
+        self.update_visibility();
+        cx.notify();
+    }
+
+    /// Заказывает миниатюры отсутствующих файлов папки новым поколением:
+    /// события прежнего поколения интерфейс отбросит, поток — прервёт пакет.
+    pub(super) fn queue_thumbnails(&mut self) {
+        self.thumb_pending.clear();
+        let paths: Vec<PathBuf> = self
+            .folder_entries
+            .iter()
+            .take(MAX_THUMBS)
+            .map(|e| e.path.clone())
+            .filter(|p| !self.thumbs.contains_key(p) && !self.thumb_failed.contains(p))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        if self.thumb_service.is_none() {
+            self.thumb_service = Some(ThumbService::spawn(self.worker.event_sender()));
+        }
+        self.thumb_generation += 1;
+        for path in &paths {
+            self.thumb_pending.insert(path.clone());
+        }
+        if let Some(service) = &self.thumb_service {
+            service.queue(self.thumb_generation, self.thumb_bg, paths);
+        }
+    }
+
+    pub(super) fn open_card(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.help.is_open() || self.selecting || self.closing || self.fatal.is_some() {
+            return;
+        }
+        self.mode = Mode::View;
+        if self.requested.as_ref() != Some(&path) || matches!(self.load, LoadState::Error(_)) {
+            self.request_load(path, cx);
+        }
+        window.focus(&self.focus[view::VIEWPORT], cx);
+        self.update_visibility();
+        cx.notify();
+    }
+
+    fn open_first_filtered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(first) = self.filtered_entries().first() {
+            let path = first.path.clone();
+            self.open_card(path, window, cx);
+        }
+    }
+
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.folder_selected() {
+            self.open_card(path, window, cx);
+        }
+    }
+
+    fn folder_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.query.is_empty() {
+            self.search.update(cx, |input, cx| input.clear(window, cx));
+            self.query.clear();
+            self.reset_folder_selection();
+            cx.notify();
+        } else {
+            self.set_mode(Mode::View, window, cx);
+        }
+    }
+
+    /// Клавиши сетки папки; работают только при фокусе на самой сетке,
+    /// чтобы не отбирать стрелки у поля поиска и кнопок.
+    fn folder_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if window.focused(cx) != Some(self.focus[view::FOLDER].clone()) {
+            return false;
+        }
+        let len = self.filtered_entries().len();
+        if len == 0 {
+            return matches!(key, "left" | "right" | "up" | "down" | "home" | "end" | "enter");
+        }
+        let sel = self.folder_sel.min(len - 1);
+        let next = match key {
+            "left" => sel.wrapping_sub(1) % len,
+            "right" => (sel + 1) % len,
+            "up" => (sel + len - 4.min(len)) % len,
+            "down" => (sel + 4.min(len)) % len,
+            "home" => 0,
+            "end" => len - 1,
+            "enter" => {
+                self.open_selected(window, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        self.folder_sel = next;
+        cx.notify();
+        true
     }
 
     fn apply_camera(&mut self, state: CamState, cx: &mut Context<Self>) {
@@ -290,6 +504,9 @@ impl Viewer {
     }
 
     fn toggle_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::View {
+            return;
+        }
         self.invalidate_navigation();
         self.only = !self.only;
         window.focus(&self.focus[view::VIEWPORT], cx);
@@ -468,6 +685,24 @@ impl Viewer {
                 Evt::Picked { seq, revision, point } if seq == self.seq && revision == self.revision => {
                     changed |= self.picked(point);
                 }
+                Evt::Thumbnail { generation, path, raw } => {
+                    if generation == self.thumb_generation {
+                        match raw {
+                            Some((w, h, rgba)) => {
+                                if let Some(icon) = RasterIcon::from_rgba(w, h, &rgba) {
+                                    self.thumbs.insert(path.clone(), icon);
+                                    self.thumb_failed.remove(&path);
+                                } else {
+                                    self.thumb_failed.insert(path.clone());
+                                }
+                            }
+                            None => {
+                                self.thumb_failed.insert(path.clone());
+                            }
+                        }
+                    }
+                    self.thumb_pending.remove(&path);
+                }
                 Evt::Dropped(path) => self.open_path(path, window, cx),
                 Evt::Input(input) => {
                     if changed && matches!(input, InputEvent::DoubleClick { .. } | InputEvent::Wheel { .. }) {
@@ -522,6 +757,23 @@ impl Viewer {
             self.toggle_help(window, cx);
         } else if self.help.is_open() {
             return;
+        } else if key.modifiers.control && matches!(key.key.as_str(), "f" | "F" | "k" | "K" | "а" | "А" | "к" | "К")
+        {
+            if self.mode == Mode::Folder {
+                window.focus(&self.search_focus, cx);
+            } else {
+                self.set_mode(Mode::Folder, window, cx);
+            }
+        } else if self.mode == Mode::Folder
+            && key.key == "enter"
+            && window.focused(cx) == Some(self.search_focus.clone())
+        {
+            // Страховка к on_submit поля: IME может съесть Enter раньше поля.
+            self.open_first_filtered(window, cx);
+        } else if self.mode == Mode::Folder && self.folder_key(key.key.as_str(), window, cx) {
+            // Выбор сетки обработан выше.
+        } else if self.mode == Mode::Folder && key.key == "escape" {
+            self.folder_escape(window, cx);
         } else if key.modifiers.control && matches!(key.key.as_str(), "o" | "O" | "щ" | "Щ") {
             self.open_dialog(cx);
         } else if key.key == "escape" && self.only {

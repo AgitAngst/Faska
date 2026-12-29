@@ -55,10 +55,32 @@ pub enum Cmd {
 pub enum Evt {
     Readers(Vec<String>),
     Version(String),
-    Loaded { seq: u64, scene: Scene },
-    Fitted { seq: u64, revision: u64, state: CamState },
-    Failed { seq: u64, path: PathBuf, error: LoadError, retained: Option<Scene> },
-    Picked { seq: u64, revision: u64, point: Option<[f64; 3]> },
+    Loaded {
+        seq: u64,
+        scene: Scene,
+    },
+    Fitted {
+        seq: u64,
+        revision: u64,
+        state: CamState,
+    },
+    Failed {
+        seq: u64,
+        path: PathBuf,
+        error: LoadError,
+        retained: Option<Scene>,
+    },
+    Picked {
+        seq: u64,
+        revision: u64,
+        point: Option<[f64; 3]>,
+    },
+    /// Миниатюра из фонового потока: `raw` — RGBA сверху вниз, `None` — не построилась.
+    Thumbnail {
+        generation: u64,
+        path: PathBuf,
+        raw: Option<(u32, u32, Vec<u8>)>,
+    },
     Dropped(PathBuf),
     Input(InputEvent),
     Fatal(String),
@@ -103,6 +125,9 @@ pub struct WorkerHandle {
     pub cmd: Sender<Cmd>,
     latest: Latest,
     events: Option<Receiver<Evt>>,
+    /// Клон отправителя для потока миниатюр. При закрытии окна отпускается
+    /// (`release_event_sender`): иначе канал никогда не отключится.
+    event_sender: Option<Sender<Evt>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -110,6 +135,7 @@ impl WorkerHandle {
     pub fn spawn(parent: isize) -> Self {
         let (cmd, rx) = mpsc::channel();
         let (tx, events) = mpsc::channel();
+        let event_sender = tx.clone();
         let latest = Latest::default();
         let gate = latest.clone();
         let join = std::thread::Builder::new()
@@ -120,11 +146,22 @@ impl WorkerHandle {
                 }
             })
             .expect("render thread");
-        Self { cmd, latest, events: Some(events), join: Some(join) }
+        Self { cmd, latest, events: Some(events), event_sender: Some(event_sender), join: Some(join) }
     }
 
     pub fn take_events(&mut self) -> Option<Receiver<Evt>> {
         self.events.take()
+    }
+
+    /// Клон отправителя событий: второму потоку (миниатюры) нужен тот же канал.
+    pub fn event_sender(&self) -> Sender<Evt> {
+        self.event_sender.clone().expect("event sender released only on shutdown")
+    }
+
+    /// Отпустить клон отправителя при закрытии: канал отключится, когда
+    /// отпустит свой клон и поток миниатюр.
+    pub fn release_event_sender(&mut self) {
+        self.event_sender = None;
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -240,10 +277,14 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
     let mut trace = Trace::new();
     // Обратный порядок удаления: сначала движок и DLL, затем текущий контекст.
     let window = GlWindow::new(parent, 16, 16, Some(tx.clone()))?;
-    let engine = Engine::create_external_wgl(Api::load()?).ok_or("Cannot create F3D engine with external WGL")?;
-    engine.set_light_intensity(1.25);
-    let _ = tx.send(Evt::Version(engine.version()));
-    let _ = tx.send(Evt::Readers(engine.reader_extensions()));
+    let engine = {
+        let _guard = crate::f3d::f3d_lock();
+        let engine = Engine::create_external_wgl(Api::load()?).ok_or("Cannot create F3D engine with external WGL")?;
+        engine.set_light_intensity(1.25);
+        let _ = tx.send(Evt::Version(engine.version()));
+        let _ = tx.send(Evt::Readers(engine.reader_extensions()));
+        engine
+    };
     trace.log("ready", 0, format_args!("{}", window.driver()));
 
     let mut shown: Option<Scene> = None;
@@ -262,6 +303,10 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        // Последовательности вызовов движка в этом потоке и в потоке
+        // миниатюр не должны пересекаться (см. f3d::F3D_LOCK). Ожидание
+        // команд замка не держит: ждём только обработки полученной пачки.
+        let _guard = crate::f3d::f3d_lock();
         // Все ожидающие движения применяем к одному кадру. Новая загрузка
         // замещает предыдущую и не ждёт команд камеры от старой модели.
         for cmd in first.into_iter().chain(rx.try_iter()) {
@@ -395,6 +440,7 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
             }
         }
     }
+    let _guard = crate::f3d::f3d_lock();
     drop(engine);
     drop(window);
     trace.log("stopped", active, format_args!(""));

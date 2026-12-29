@@ -9,6 +9,18 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::{Mutex, MutexGuard};
+
+/// Два движка F3D в одном процессе (основной и миниатюр) нельзя вызывать
+/// одновременно: внутри VTK есть общие глобальные состояния, параллельные
+/// вызовы падали в `f3d.dll`. Все последовательности вызовов движка в обоих
+/// потоках сериализуем этим замком. Внутри `Engine` замка нет — чтобы
+/// вложенные вызовы (например, рендер в `apply_state`) не заклинили.
+pub static F3D_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn f3d_lock() -> MutexGuard<'static, ()> {
+    F3D_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 type Mod = *mut c_void;
 
@@ -421,6 +433,48 @@ impl Engine {
         })();
         unsafe { (self.api.image_delete)(img) };
         result.filter(|p| p.iter().all(|v| v.is_finite()))
+    }
+
+    /// Текущая сцена кадром в RGBA для миниатюры: рендер в изображение и копия
+    /// пикселей. Строки источника идут снизу вверх — переворачиваем под
+    /// порядок GPUI (сверху вниз); ориентация проверена тестом миниатюр.
+    pub fn render_rgba(&self, width: i32, height: i32) -> Option<(u32, u32, Vec<u8>)> {
+        self.set_size(width, height);
+        if !self.render() {
+            return None;
+        }
+        let img = unsafe { (self.api.window_render_to_image)(self.window, 0) };
+        if img.is_null() {
+            return None;
+        }
+        let (w, h, ch) = unsafe {
+            ((self.api.image_get_width)(img), (self.api.image_get_height)(img), (self.api.image_get_channel_count)(img))
+        };
+        let result = (|| {
+            if w == 0 || h == 0 || !matches!(ch, 3 | 4) {
+                return None;
+            }
+            let content = unsafe { (self.api.image_get_content)(img) };
+            if content.is_null() {
+                return None;
+            }
+            let (w, h, ch) = (w as usize, h as usize, ch as usize);
+            let total = w.checked_mul(h)?.checked_mul(ch)?;
+            let src = unsafe { std::slice::from_raw_parts(content, total) };
+            let mut rgba = vec![255u8; w.checked_mul(h)?.checked_mul(4)?];
+            for row in 0..h {
+                let src_row = (h - 1 - row) * w * ch;
+                let dst_row = row * w * 4;
+                for x in 0..w {
+                    let s = src_row + x * ch;
+                    let d = dst_row + x * 4;
+                    rgba[d..d + 3].copy_from_slice(&src[s..s + 3]);
+                }
+            }
+            Some((w as u32, h as u32, rgba))
+        })();
+        unsafe { (self.api.image_delete)(img) };
+        result
     }
 }
 

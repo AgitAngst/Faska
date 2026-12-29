@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.2.0
+
+Second stage: the Folder mode from the approved mockup — browse a folder by real thumbnails
+instead of flipping files blindly, plus a hideable thumbnail strip in View mode.
+Source files are still only read, never modified (checksum sets verified again for this stage).
+
+### Added
+
+- Folder mode (View/Folder tabs in the header): a grid of the supported models in the opened
+  file's folder with a thumbnail, file name and size on each card; the folder path and a
+  "shown of total" counter are visible. Empty states explain themselves (no file opened yet,
+  no supported models in the folder).
+- Search in Folder mode: substring match on the file name or exact extension match, case-insensitive
+  including Cyrillic; a leading dot searches by extension only. `Ctrl+F`/`Ctrl+K` focuses the
+  search, `Enter` in the field opens the first match, the clear button and `Esc` reset the query.
+- Keyboard selection in the folder grid (arrows, `Home`/`End`, `Enter`); moving the selection
+  never changes the shown model until a card is actually opened. The shown model is marked with
+  an accent bar and a check mark on its card.
+- Thumbnail strip in View mode: a hideable horizontal strip (the "Strip" toggle in the toolbar)
+  with the same cards and the same active mark as the folder grid; clicking a card loads that
+  file through the usual loading rules (pin view, error handling and stale-load discarding
+  behave exactly as with arrow-key browsing). The strip hides together with the panels in
+  Model-only mode.
+- Background thumbnail thread with its own hidden WGL window and a second F3D engine: thumbnails
+  are rendered offscreen (`render_to_image`, 320×180) in list order, in generation-tagged
+  batches so a folder switch abandons the previous batch; the first 256 files of a folder get
+  thumbnails, the rest keep a placeholder. A file that fails to render shows a warning icon
+  instead of a thumbnail and can still be opened normally (with the usual error banner).
+- All engine call sequences of both threads are serialized by one lock (`F3D_LOCK`): parallel
+  calls into two engines crashed inside `f3d.dll` during live testing; no crashes occurred
+  after serialization.
+
+### Verified
+
+- Full local checks pass on this PC: `cargo fmt --check`, 24 unit tests, clippy for Windows and
+  for Linux (`cargo-zigbuild`), plus the two ignored WGL tests run separately (surface-depth
+  picking from 0.1.0 and thumbnail orientation/alpha on an asymmetric fixture).
+- Live window sessions with screenshots in RU/EN × light/dark at normal and minimum sizes:
+  folder grid and strip with real thumbnails (including the 819,200-triangle sphere and the
+  overlap detail in the correct orientation), broken-file warning card, active-model marks in
+  both places, arrow-key selection followed by `Enter` (opens the selected file, selection
+  alone leaves the scene untouched), card click opening, Cyrillic search ("дет" → one match),
+  `Enter` in search opening the first match, `Ctrl+F`, `Esc` behaviour in search and grid,
+  strip toggle off, Model-only hiding the strip, return from Folder preserving the camera,
+  opening a damaged file from the folder (error banner, previous scene and name retained),
+  empty-folder and no-file-opened states.
+- The window stays responsive while thumbnails are being built (mode switches, search and
+  viewing a heavy model during generation), stale-generation thumbnails never appear in a new
+  folder, and the window closes cleanly: the thumbnail thread is stopped on close so its event
+  sender releases the channel (processes exited with code 0 after `WM_CLOSE`).
+
+### Known limitations
+
+- Thumbnails are built for the first 256 files of a folder; there is no on-disk thumbnail cache
+  and no virtualization of very large folders (the grid renders all cards). Regeneration after
+  external file changes happens on folder re-entry.
+- `Esc` with focus inside the search field clears the query and returns to View in one press
+  (the field's own Escape handling runs first); with focus on the grid, `Esc` clears the query
+  first and returns on the second press.
+- Unverified carries over from 0.1.0: live Explorer drag-and-drop, display scaling other than
+  125% and multi-monitor moves, the visible Tab focus ring and screen-reader announcements,
+  live Windows system-theme switching. Clipboard paste into the search field was not confirmed
+  by automation; typing in the Russian layout was verified live.
+- Inspect and Compare modes from the approved mockup are not part of this version yet.
+
 ## 0.1.0
 
 First working version: a fast viewer for local 3D models with an Anvil (GPUI) interface and

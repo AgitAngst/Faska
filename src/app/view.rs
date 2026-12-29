@@ -1,7 +1,7 @@
 //! Окно Anvil. Интерактивные элементы вынесены за границы нативной поверхности.
 
 use super::{
-    LoadState, Viewer,
+    LoadState, Mode, Viewer,
     text::{self, Text},
 };
 use crate::camera::{self, CamState};
@@ -10,18 +10,19 @@ use crate::util::human_size;
 use crate::worker::Cmd;
 use anvil_gpui::gpui::prelude::*;
 use anvil_gpui::gpui::{
-    AccessibleAction, Div, ExternalPaths, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathBuilder,
-    Pixels, Point, Rgba, Role, Window, canvas, div, point, px,
+    AccessibleAction, Div, ElementId, ExternalPaths, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    ObjectFit, PathBuilder, Pixels, Point, Rgba, Role, StyledImage, Window, canvas, div, img, point, px,
 };
 use anvil_gpui::palette::ensure_contrast;
 use anvil_gpui::{
-    Button, Dialog, Icon, IconButton, Kind, KitSettings, Lang, Mono, Note, Palette, Segmented, SegmentedOption,
-    Spinner, ThemeChoice, Title, Toggle, sizes, typography,
+    Button, Dialog, Icon, IconButton, Kind, KitSettings, Lang, Mono, Note, Palette, RasterIcon, Segmented,
+    SegmentedOption, Spinner, TabOption, Tabs, ThemeChoice, Title, Toggle, sizes, typography,
 };
 use std::path::Path;
 
 pub(super) const VIEWPORT: usize = 0;
-pub(super) const FOCUS_COUNT: usize = 26;
+pub(super) const FOLDER: usize = 28;
+pub(super) const FOCUS_COUNT: usize = 30;
 const CLOSE_HELP: usize = 25;
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".", env!("F3D_UI_BUILD"));
 const CUBE_SIDE: f64 = 52.0;
@@ -109,14 +110,17 @@ impl Viewer {
             .child(Mono::at(p, "version".into(), VERSION).color(p.weak))
             .child(div().w(px(12.0)))
             .child(
-                row()
-                    .h_full()
-                    .px(px(8.0))
-                    .border_b_2()
-                    .border_color(p.accent)
-                    .text_color(p.text)
-                    .font(typography::CARD_TITLE.font())
-                    .child(t.view),
+                Tabs::new(
+                    p,
+                    "mode",
+                    t.modes,
+                    vec![TabOption::new(t.view), TabOption::new(t.folder)],
+                    if self.mode == Mode::View { 0 } else { 1 },
+                )
+                .focus_handles(vec![self.h(26), self.h(27)])
+                .on_select(cx, |this, idx, window, cx| {
+                    this.set_mode(if idx == 0 { Mode::View } else { Mode::Folder }, window, cx);
+                }),
             )
             .child(div().flex_1())
             .child(languages)
@@ -198,6 +202,19 @@ impl Viewer {
                     .disabled(!ready)
                     .on_click(cx, |this, _, cx| this.toggle_ortho(cx)),
             )
+            .child(
+                Toggle::new(p, "ribbon-toggle", t.ribbon_hint, self.ribbon)
+                    .focus(self.h(29))
+                    .label(t.ribbon)
+                    .disabled(self.siblings.len() < 2 || self.fatal.is_some())
+                    .on_click(cx, |this, _, cx| {
+                        this.ribbon = !this.ribbon;
+                        if this.ribbon {
+                            this.queue_thumbnails();
+                        }
+                        cx.notify();
+                    }),
+            )
             .child(IconButton::new(p, "info", Icon::Info, t.info).focus(self.h(11)).on_click(cx, |this, _, cx| {
                 this.info = !this.info;
                 cx.notify();
@@ -241,7 +258,9 @@ impl Viewer {
             .border_t_1()
             .border_color(p.border)
             .child(details);
-        if self.scene.is_some() {
+        if self.mode == Mode::Folder {
+            bar = bar.child(Note::new(p, "folder-hints", t.folder_keys_hint));
+        } else if self.scene.is_some() {
             bar = bar.child(Note::new(p, "mouse-hints", t.mouse_hint));
         }
         if !self.version.is_empty() {
@@ -547,11 +566,262 @@ impl Viewer {
         )
     }
 
+    fn folder_toolbar(&self, p: Palette, t: &Text, cx: &Context<Self>) -> impl IntoElement {
+        let mut folder_label = div().min_w(px(0.0)).flex_1().overflow_hidden();
+        match &self.folder {
+            Some(folder) => {
+                folder_label = folder_label.child(
+                    Mono::at(p, "folder-path".into(), folder.display().to_string()).color(p.weak).truncate(true),
+                );
+            }
+            None => {
+                folder_label = folder_label.child(Note::at(p, "folder-first".into(), t.folder_first).truncate(true));
+            }
+        }
+        let mut bar = row()
+            .id("folder-toolbar")
+            .role(Role::Toolbar)
+            .aria_label(t.folder)
+            .h(px(46.0))
+            .w_full()
+            .flex_none()
+            .px(px(sizes::BAR_PAD_X))
+            .bg(p.card)
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                Button::secondary(p, "open", t.open)
+                    .focus(self.h(6))
+                    .disabled(self.fatal.is_some())
+                    .on_click(cx, |this, _, cx| this.open_dialog(cx)),
+            )
+            .child(folder_label);
+        if !self.folder_entries.is_empty() {
+            bar = bar.child(Note::at(
+                p,
+                "folder-count".into(),
+                format!("{} {} {}", self.filtered_entries().len(), t.of, self.folder_entries.len()),
+            ));
+        }
+        bar.child(div().w(px(280.0)).flex_none().child(self.search.clone()))
+    }
+
+    fn folder_message(
+        &self,
+        p: Palette,
+        t: &Text,
+        cx: &Context<Self>,
+        heading: &'static str,
+        hint: &'static str,
+        open: bool,
+    ) -> impl IntoElement {
+        let mut body = div()
+            .id("folder-message")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .px(px(32.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.0));
+        body = body
+            .child(Icon::Folder.element(px(44.0), p.accent_text))
+            .child(Title::new(p, "folder-message-title", heading))
+            .child(div().max_w_full().child(Note::at(p, "folder-message-hint".into(), hint).truncate(false)));
+        if open {
+            body = body.child(
+                div().pt(px(6.0)).child(
+                    Button::primary(p, "folder-open", t.open)
+                        .focus(self.h(17))
+                        .on_click(cx, |this, _, cx| this.open_dialog(cx)),
+                ),
+            );
+        }
+        body
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn card(
+        &self,
+        p: Palette,
+        t: &Text,
+        en: bool,
+        path: &Path,
+        bytes: u64,
+        active: bool,
+        selected: bool,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let (width, image_h) = if compact { (128.0, 56.0) } else { (176.0, 104.0) };
+        let name = file_name(path);
+        let failed = self.thumb_failed.contains(path);
+        let mut area = div().w_full().h(px(image_h)).bg(p.raised).flex().items_center().justify_center();
+        match self.thumbs.get(path) {
+            Some(RasterIcon::Render(image)) => {
+                area = area.child(img(image.clone()).w_full().h(px(image_h)).object_fit(ObjectFit::Contain));
+            }
+            Some(RasterIcon::Encoded(image)) => {
+                area = area.child(img(image.clone()).w_full().h(px(image_h)).object_fit(ObjectFit::Contain));
+            }
+            None => {
+                area = if self.thumb_failed.contains(path) {
+                    area.child(Icon::Warning.element(px(28.0), p.danger))
+                } else {
+                    area.child(Icon::Image.element(px(28.0), p.weak))
+                };
+            }
+        }
+        let mut card = div()
+            .id(ElementId::from(format!("{}-{}", if compact { "ribbon" } else { "folder" }, path.display())))
+            .relative()
+            .w(px(width))
+            .flex_none()
+            .rounded(px(sizes::RADIUS_CARD))
+            .overflow_hidden()
+            .bg(p.card)
+            .border_2()
+            .border_color(if active {
+                p.accent
+            } else if selected {
+                p.accent_text
+            } else {
+                p.border
+            })
+            .role(Role::Button)
+            .aria_label(if failed {
+                format!("{name} · {} · {}", human_size(bytes, en), t.thumb_failed)
+            } else {
+                format!("{name} · {}", human_size(bytes, en))
+            })
+            .cursor_pointer()
+            .hover(|style| style.bg(p.raised))
+            .on_click(cx.listener({
+                let path = path.to_path_buf();
+                move |this, _, window, cx| this.open_card(path.clone(), window, cx)
+            }))
+            .on_a11y_action(AccessibleAction::Click, {
+                let weak = cx.weak_entity();
+                let path = path.to_path_buf();
+                move |_, _, cx| {
+                    let _ = weak.update_in(cx, |this, window, cx| this.open_card(path.clone(), window, cx));
+                }
+            })
+            .child(area)
+            .child(
+                div().min_w(px(0.0)).px(px(8.0)).pt(px(6.0)).overflow_hidden().child(
+                    Title::sized_at(p, format!("card-name-{}", path.display()).into(), name, typography::BODY.size)
+                        .truncate(true),
+                ),
+            );
+        if !compact {
+            let detail = human_size(bytes, en);
+            card = card.child(div().px(px(8.0)).pb(px(8.0)).child(
+                Mono::at(p, format!("card-size-{}", path.display()).into(), detail).color(p.weak).truncate(true),
+            ));
+        } else {
+            card = card.child(div().h(px(8.0)));
+        }
+        if active {
+            card = card
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(6.0))
+                        .right(px(6.0))
+                        .size(px(22.0))
+                        .rounded_full()
+                        .bg(p.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::Check.element(px(14.0), p.on_accent)),
+                )
+                .child(div().absolute().bottom(px(0.0)).left(px(0.0)).w_full().h(px(4.0)).bg(p.accent));
+        }
+        card
+    }
+
+    fn folder_grid(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> impl IntoElement {
+        if self.folder.is_none() {
+            return self.folder_message(p, t, cx, t.folder, t.folder_first, true).into_any_element();
+        }
+        if self.folder_entries.is_empty() {
+            return self.folder_message(p, t, cx, t.folder_empty, t.folder_first, true).into_any_element();
+        }
+        let filtered = self.filtered_entries();
+        if filtered.is_empty() {
+            return self.folder_message(p, t, cx, t.nothing_found, t.adjust_search, false).into_any_element();
+        }
+        let active = self.active_path().map(|p| p.to_owned());
+        let sel = self.folder_sel.min(filtered.len() - 1);
+        let mut wrap = div().flex().flex_row().flex_wrap().items_start().gap(px(12.0)).p(px(16.0));
+        for (idx, entry) in filtered.iter().enumerate() {
+            wrap = wrap.child(self.card(
+                p,
+                t,
+                lang == Lang::En,
+                &entry.path,
+                entry.bytes,
+                active.as_deref() == Some(entry.path.as_path()),
+                idx == sel,
+                false,
+                cx,
+            ));
+        }
+        div()
+            .id("folder-scroll")
+            .role(Role::Region)
+            .aria_label(t.folder)
+            .track_focus(&self.focus[FOLDER])
+            .border_2()
+            .border_color(p.bg)
+            .focus_visible(move |style| style.border_color(p.accent_text))
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .child(wrap)
+            .into_any_element()
+    }
+
+    fn ribbon(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> Div {
+        let active = self.active_path().map(|p| p.to_owned());
+        let mut strip =
+            div().id("ribbon-scroll").flex().flex_row().gap(px(8.0)).flex_1().min_w(px(0.0)).overflow_x_scroll();
+        for entry in &self.folder_entries {
+            strip = strip.child(self.card(
+                p,
+                t,
+                lang == Lang::En,
+                &entry.path,
+                entry.bytes,
+                active.as_deref() == Some(entry.path.as_path()),
+                false,
+                true,
+                cx,
+            ));
+        }
+        div()
+            .flex_none()
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .bg(p.surface)
+            .border_t_1()
+            .border_color(p.border)
+            .child(strip)
+    }
+
     fn help_dialog(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> Dialog {
         let mut rows = div().flex().flex_col().gap(px(4.0));
         for (name, keys) in [
             (t.open, "Ctrl+O"),
             (t.browse, "← / →"),
+            (t.search, "Ctrl+F"),
+            (t.folder_select, "↑↓←→ / Enter"),
             (t.pin, "P"),
             (t.orbit, t.drag),
             (t.pan, t.pan_gesture),
@@ -601,6 +871,15 @@ impl Render for Viewer {
             self.worker.send(Cmd::SetBackground(bg));
             self.last_bg = Some(bg);
         }
+        self.thumb_bg = bg;
+        let applied = (settings.language, p.bg, p.surface, p.text);
+        if self.search_applied != Some(applied) {
+            self.search_applied = Some(applied);
+            self.search.update(cx, |input, cx| {
+                input.set_palette(p, cx);
+                input.set_localization(t.search, t.search_ph, cx);
+            });
+        }
         let mut root = div()
             .id("viewer")
             .relative()
@@ -618,8 +897,13 @@ impl Render for Viewer {
                 }
             }));
         if !self.only {
-            root = root.child(self.header(p, t, settings, cx)).child(self.toolbar(p, t, cx));
-            if self.info {
+            root = root.child(self.header(p, t, settings, cx));
+            if self.mode == Mode::View {
+                root = root.child(self.toolbar(p, t, cx));
+            } else {
+                root = root.child(self.folder_toolbar(p, t, cx));
+            }
+            if self.info && self.mode == Mode::View {
                 root = root.child(
                     div()
                         .flex_none()
@@ -635,13 +919,20 @@ impl Render for Viewer {
         if let Some(notice) = self.notice(p, t, cx) {
             root = root.child(notice);
         }
-        let mut content = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row().child(self.viewport(p, t, cx));
-        if !self.only
-            && let Some(scene) = &self.scene
-        {
-            content = content.child(self.orientation(p, t, scene.state, cx));
+        if self.mode == Mode::View {
+            let mut content = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row().child(self.viewport(p, t, cx));
+            if !self.only
+                && let Some(scene) = &self.scene
+            {
+                content = content.child(self.orientation(p, t, scene.state, cx));
+            }
+            root = root.child(content);
+            if !self.only && self.ribbon && self.folder_entries.len() > 1 {
+                root = root.child(self.ribbon(p, t, settings.language, cx));
+            }
+        } else {
+            root = root.child(self.folder_grid(p, t, settings.language, cx));
         }
-        root = root.child(content);
         if !self.only {
             root = root.child(self.status(p, t, settings.language, cx));
         }

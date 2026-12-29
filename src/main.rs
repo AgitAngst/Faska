@@ -7,6 +7,8 @@ mod bench;
 #[cfg(windows)]
 mod f3d;
 #[cfg(windows)]
+mod thumbs;
+#[cfg(windows)]
 mod wgl;
 #[cfg(windows)]
 mod worker;
