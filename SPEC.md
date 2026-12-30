@@ -9,9 +9,8 @@ title: Faska — план разработки
 Главный сценарий: открыть модель, рассмотреть деталь, закрепить ракурс и перейти
 к соседней версии файла. Исходные файлы остаются без изменений.
 
-Первые шесть этапов и переименование в Faska [архивированы](openspec/changes/archive/).
+Семь этапов и переименование в Faska [архивированы](openspec/changes/archive/).
 Их требования собраны в [основных спецификациях](openspec/specs/).
-Требования седьмого этапа находятся в [изменении OpenSpec](openspec/changes/add-folder-audit/).
 В 0.6.0 добавлен [переход от отчёта к модели](#шестой-этап--показать-ошибки-на-модели-версия-060).
 В 0.7.0 добавлена [проверка моделей в папке](#седьмой-этап--проверка-моделей-в-папке-версия-070).
 
@@ -121,16 +120,17 @@ title: Faska — план разработки
 
 ## Седьмой этап — «Проверка моделей в папке», версия 0.7.0
 
-Изменение OpenSpec: [`add-folder-audit`](openspec/changes/add-folder-audit/proposal.md).
-[Техническое решение](openspec/changes/add-folder-audit/design.md)
-и [задачи с проверками](openspec/changes/add-folder-audit/tasks.md).
+Изменение OpenSpec: [`add-folder-audit`](openspec/changes/archive/2026-12-31-add-folder-audit/proposal.md).
+Выпущена [Faska 0.7.0.28](https://github.com/AgitAngst/Faska/releases/tag/v0.7.0).
+[Техническое решение](openspec/changes/archive/2026-12-31-add-folder-audit/design.md)
+и [задачи с проверками](openspec/changes/archive/2026-12-31-add-folder-audit/tasks.md).
 [Управление](docs/guide/usage.md#проверка-папки) и [формат JSON](docs/guide/audit.md#json-сводки).
 
-1. В [«Папке»](openspec/changes/add-folder-audit/specs/folder-browsing/spec.md)
+1. В [«Папке»](openspec/specs/folder-browsing/spec.md#requirement-выбор-моделей-для-проверки-в-папке)
    запустить проверку всех подходящих моделей текущего каталога или результатов поиска.
-2. [Проверить модели](openspec/changes/add-folder-audit/specs/folder-audit/spec.md)
+2. [Проверить модели](openspec/specs/folder-audit/spec.md)
    по одному профилю в фоне. Отобрать файлы с проблемами, при необходимости
    остановить проверку и сохранить готовую часть сводки в JSON.
-3. Открыть [подробный отчёт](openspec/changes/add-folder-audit/specs/game-asset-audit/spec.md)
+3. Открыть [подробный отчёт](openspec/specs/game-asset-audit/spec.md#requirement-подробная-проверка-из-сводки-папки)
    выбранной модели, рассмотреть находку и вернуться к той же строке.
    После исправления перепроверить один файл.

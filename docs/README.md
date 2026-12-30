@@ -55,10 +55,10 @@ Faska распространяется по [лицензии MIT](../LICENSE). 
 Подробности — [как пользоваться](guide/usage.md) и [как это устроено](architecture/overview.md).
 Вид окна — [гайдлайн интерфейса](ui-guideline.md). План и этапы — [SPEC.md](../SPEC.md),
 состояние и непроверенное — [HANDOFF.md](../HANDOFF.md). Действующие требования —
-в [спецификациях OpenSpec](../openspec/specs/). [Задачи седьмого этапа](../openspec/changes/add-folder-audit/tasks.md)
-относятся к проверке папки. Решения и задачи предыдущих шести этапов,
-включая [проверки подсветки](../openspec/changes/archive/2026-12-30-add-finding-highlights/tasks.md),
-собраны в [архиве](../openspec/changes/archive/).
+в [спецификациях OpenSpec](../openspec/specs/). Решения и задачи семи этапов собраны
+в [архиве](../openspec/changes/archive/), включая
+[подсветку находок](../openspec/changes/archive/2026-12-30-add-finding-highlights/tasks.md)
+и [проверку моделей в папке](../openspec/changes/archive/2026-12-31-add-folder-audit/tasks.md).
 
 ## Установка и запуск
 
