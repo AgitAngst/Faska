@@ -5,6 +5,7 @@ use super::*;
 use std::rc::Rc;
 
 mod diagnostic;
+mod highlight;
 mod playback;
 use diagnostic::Diagnostic;
 
@@ -30,6 +31,7 @@ pub(super) struct Deck<'w> {
     pub guides: Guides,
     pub motion: Motion,
     diagnostic: Option<Diagnostic<'w>>,
+    highlight: Option<highlight::Overlay<'w>>,
 }
 
 impl Drop for Deck<'_> {
@@ -37,6 +39,7 @@ impl Drop for Deck<'_> {
         let _guard = f3d_lock();
         self.models = Pair::default();
         self.diagnostic = None;
+        self.highlight = None;
         self.first = None;
     }
 }
@@ -63,6 +66,7 @@ impl<'w> Deck<'w> {
             guides: Guides::default(),
             motion: Motion::default(),
             diagnostic: None,
+            highlight: None,
         })
     }
 
@@ -102,6 +106,7 @@ impl<'w> Deck<'w> {
             versions: Pair(version(Side::A), version(Side::B)),
             pose: (!self.motion.player.playing).then_some(self.motion.pose),
             surface: self.surface(),
+            highlight: self.highlight.as_ref().map(|h| h.request.stamp),
         }
     }
 
@@ -114,12 +119,12 @@ impl<'w> Deck<'w> {
         expected: Stamp,
         alpha: bool,
     ) -> Result<(crate::f3d::Frame, Vec<u8>), capture::Error> {
-        if latest.current() != seq || self.stamp() != expected {
+        if !latest.matches_capture(seq, expected) || self.stamp() != expected {
             return Err(capture::Error::Changed);
         }
         let _guard = f3d_lock();
         let result = self.snapshot(alpha).ok_or(capture::Error::Capture);
-        if latest.current() == seq { result } else { Err(capture::Error::Changed) }
+        if latest.matches_capture(seq, expected) { result } else { Err(capture::Error::Changed) }
     }
 
     pub fn fit(&self) -> Option<CamState> {
@@ -277,6 +282,7 @@ impl<'w> Deck<'w> {
                     });
                     match success {
                         Some(true) => {
+                            self.highlight = None;
                             trace.frame(seq, self.size, view.camera);
                             trace.log(
                                 "loaded",

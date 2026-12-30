@@ -1521,9 +1521,26 @@ mod tests {
                 }
                 let source = Source::load(&snapshot, &|| false).unwrap();
                 let settings = Settings { mode: Mode::Normals, ..Settings::default() };
+                let edges = crate::audit::check(&asset, &|| false)
+                    .unwrap()
+                    .findings
+                    .into_iter()
+                    .find(|f| f.code == "topology.open_edge")
+                    .unwrap()
+                    .places
+                    .unwrap();
+                assert_eq!(
+                    source.highlight(edges.clone(), &[0, 0], 0., &|| false).unwrap_err(),
+                    crate::surface::highlight::Failure::Surface(crate::surface::Error::Pose)
+                );
                 for time in [0., 0.5, 1.] {
                     let geometry = source.build(settings, &[0], time, &|| false).unwrap();
                     assert_eq!(geometry.vertices.len(), 6);
+                    let h = source.highlight(edges.clone(), &[0], time, &|| false).unwrap();
+                    assert_eq!(h.locations[0].face.corners, [0, 1, 2]);
+                    let mark = h.mark(Default::default()).unwrap();
+                    assert_eq!(mark.primary[0], geometry.vertices[0].xyz.map(f64::from));
+                    assert_eq!(mark.primary[1], geometry.vertices[1].xyz.map(f64::from));
                     let x = geometry.vertices.iter().map(|v| v.xyz[0]).fold(f32::INFINITY, f32::min);
                     assert!((f64::from(x) - time * 0.75).abs() < 1e-5, "{kind}, binary={binary}, t={time}, x={x}");
                 }

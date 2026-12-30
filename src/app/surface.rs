@@ -15,7 +15,7 @@ pub(super) struct Inspector {
     pub help: Option<DisplayMode>,
     pub slider: SliderState,
     pub busy: bool,
-    source: Option<Arc<Source>>,
+    pub(super) source: Option<Arc<Source>>,
     pending: Option<Arc<AtomicBool>>,
     generation: u64,
     drag: Option<(i32, i32)>,

@@ -11,6 +11,7 @@ use faska::animation::{Action, Player, Problem, Track};
 use faska::compare::{Comparison, Layout, Pair, Side};
 use faska::resources::{self, Snapshot};
 use faska::surface;
+use faska::surface::highlight::{Failure as HighlightFailure, Focus, Highlight};
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
@@ -60,6 +61,31 @@ pub struct Stamp {
     /// Во время воспроизведения снимаем последний показанный кадр.
     pub pose: Option<u64>,
     pub surface: surface::Settings,
+    pub highlight: Option<HighlightStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    pub id: u64,
+    pub report: u64,
+    pub seq: u64,
+    pub side: Side,
+    pub versions: Pair<Option<u64>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HighlightStamp {
+    pub ticket: Ticket,
+    pub pose: u64,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HighlightRequest {
+    pub stamp: HighlightStamp,
+    pub focus: Focus,
+    pub data: Arc<Highlight>,
+    pub start: Instant,
 }
 
 #[derive(Debug)]
@@ -128,6 +154,9 @@ pub enum LoadError {
 
 #[derive(Debug)]
 pub enum Cmd {
+    Freeze(Ticket),
+    Highlight(Box<HighlightRequest>),
+    EndHighlight,
     Thumbnails(crate::thumbs::Progress),
     Surface(SurfaceRequest),
     ClearSurface,
@@ -151,6 +180,14 @@ pub enum Cmd {
 
 #[derive(Debug)]
 pub enum Evt {
+    Frozen {
+        ticket: Ticket,
+        motion: Box<Motion>,
+    },
+    Highlighted {
+        stamp: HighlightStamp,
+        result: Result<Focus, HighlightFailure>,
+    },
     Thumbnails(crate::thumbs::Progress),
     Surface {
         id: u64,
@@ -206,38 +243,58 @@ pub enum InputEvent {
 
 const STOP: u64 = u64::MAX;
 
+type Selection = (Ticket, u64);
+
 #[derive(Clone, Default)]
-struct Latest(Arc<Mutex<Pair<u64>>>, Arc<Mutex<u64>>);
+struct Latest {
+    loads: Arc<Mutex<Pair<u64>>>,
+    seek: Arc<Mutex<u64>>,
+    selection: Arc<Mutex<Option<Selection>>>,
+}
 
 impl Latest {
+    fn highlight(&self, value: Option<Selection>) {
+        *self.selection.lock().unwrap_or_else(|e| e.into_inner()) = value;
+    }
+
+    fn publish_highlight<T>(&self, ticket: Ticket, revision: u64, action: impl FnOnce() -> T) -> Option<T> {
+        let active = self.selection.lock().unwrap_or_else(|e| e.into_inner());
+        (*active == Some((ticket, revision)) && self.current() == ticket.seq && ticket.seq != STOP).then(action)
+    }
+
+    fn matches_capture(&self, seq: u64, stamp: Stamp) -> bool {
+        let active = self.selection.lock().unwrap_or_else(|e| e.into_inner());
+        *active == stamp.highlight.map(|s| (s.ticket, s.revision)) && self.current() == seq
+    }
+
     fn seek(&self, id: u64) {
-        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = id;
+        *self.seek.lock().unwrap_or_else(|e| e.into_inner()) = id;
     }
 
     fn if_current<T>(&self, seek: Option<u64>, action: impl FnOnce() -> T) -> Option<T> {
         let Some(id) = seek else { return Some(action()) };
-        let value = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let value = self.seek.lock().unwrap_or_else(|e| e.into_inner());
         (*value == id).then(action)
     }
 
     fn request(&self, side: Side, seq: u64) {
-        let mut ids = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids = self.loads.lock().unwrap_or_else(|e| e.into_inner());
         ids[side] = ids[side].max(seq);
     }
 
     fn is(&self, side: Side, seq: u64) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())[side] == seq
+        self.loads.lock().unwrap_or_else(|e| e.into_inner())[side] == seq
     }
 
     fn current(&self) -> u64 {
-        let ids = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = self.loads.lock().unwrap_or_else(|e| e.into_inner());
         ids.0.max(ids.1)
     }
 
     /// Сериализуем регистрацию запроса с последней проверкой и показом.
     /// Чтение файлов, рендер и разрушение движков всегда вне этого участка.
     fn publish<T>(&self, side: Side, seq: u64, action: impl FnOnce() -> T) -> Option<T> {
-        let ids = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = self.loads.lock().unwrap_or_else(|e| e.into_inner());
         (ids[side] == seq && ids.0 != STOP && ids.1 != STOP).then(action)
     }
 }
@@ -298,6 +355,21 @@ impl WorkerHandle {
     }
 
     pub fn send(&self, cmd: Cmd) {
+        match &cmd {
+            Cmd::Freeze(ticket) => self.latest.highlight(Some((*ticket, 0))),
+            Cmd::Highlight(request) => {
+                let s = request.stamp;
+                self.latest.highlight(Some((s.ticket, s.revision)));
+            }
+            Cmd::EndHighlight
+            | Cmd::Load(_)
+            | Cmd::Cancel { .. }
+            | Cmd::Swap
+            | Cmd::Compare(_)
+            | Cmd::Playback { .. }
+            | Cmd::Shutdown => self.latest.highlight(None),
+            _ => {}
+        }
         match cmd {
             Cmd::Load(req) => {
                 self.latest.request(req.side, req.seq);
@@ -437,6 +509,20 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
         for cmd in first.into_iter().chain(rx.try_iter()) {
             match cmd {
                 Cmd::Shutdown => break 'render,
+                Cmd::Freeze(ticket) => {
+                    deck.freeze(ticket, &latest, &mut trace);
+                    clock.reset();
+                }
+                Cmd::Highlight(request) => {
+                    let _guard = f3d_lock();
+                    if deck.show_highlight(*request, &latest, &mut trace, || window.present()) {
+                        dirty = false;
+                    }
+                }
+                Cmd::EndHighlight => {
+                    let _guard = f3d_lock();
+                    dirty |= deck.end_highlight(&mut trace, latest.current());
+                }
                 Cmd::Thumbnails(p) => trace.log(
                     "thumbnails",
                     p.generation,
@@ -564,6 +650,11 @@ fn thread_main(parent: isize, rx: Receiver<Cmd>, tx: &Sender<Evt>, latest: Lates
         }
         if dirty && on_screen && deck.has_model() && latest.current() != STOP {
             let _guard = f3d_lock();
+            if deck.highlighted() {
+                deck.redraw_highlight(&latest, &mut trace);
+                dirty = false;
+                continue;
+            }
             if deck.draw_with(&deck.motion.player, deck.guides).is_none() {
                 if !deck.clear_surface() || deck.draw_with(&deck.motion.player, deck.guides).is_none() {
                     return Err("F3D failed to render the model".into());

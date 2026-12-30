@@ -131,6 +131,11 @@ impl Deck<'_> {
     }
 
     pub(super) fn snapshot(&self, alpha: bool) -> Option<(Frame, Vec<u8>)> {
+        if let Some(overlay) = &self.highlight {
+            let frame = overlay.snapshot(self, alpha)?;
+            let png = self.models[overlay.request.stamp.ticket.side].as_ref()?.layer.engine()?.encode_png(&frame)?;
+            return Some((frame, png));
+        }
         let Some(diagnostic) = &self.diagnostic else { return self.composition().snapshot(alpha) };
         let frame = diagnostic.render(self, &self.motion.player, Some(alpha), self.guides).ok()??;
         let png = self.models.0.as_ref()?.layer.engine()?.encode_png(&frame)?;

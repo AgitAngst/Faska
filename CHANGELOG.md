@@ -1,5 +1,82 @@
 # Changelog
 
+## 0.6.0
+
+Open **Game asset review** with **Ctrl+G**, choose **Findings** and select **Show on
+model** to inspect the face, edge or UV coordinates behind a result. Use
+**Back to findings** or **Esc** to return to the same row.
+
+### Finding locations
+
+- Game asset review now retains the source triangles behind degenerate and duplicate
+  faces, inverted normals, open edges, non-manifold edges and inconsistent
+  winding. An edge points to its first occurrence, even across split vertices.
+- Degenerate, mirrored, out-of-range and overlapping UVs keep the original UV
+  set and triangle numbers. Each overlap counts as one pair. Touching borders
+  still count as zero overlaps.
+- Keep up to 64 reproducible examples per row. Totals include every case
+  found within the existing analysis limits. Running out of comparisons is
+  reported separately from the example limit.
+- Reapplying a profile preserves the locations when rows change status or move
+  in the list. The clipboard text and version 1 game review JSON keep the
+  same fields and counts. Locations live only in memory.
+- Selecting a status still marks the row for copying. For scene totals,
+  missing resources, skipped checks and rejected imports, the info button
+  explains why there is no location to display.
+
+### Inspect a location
+
+- Pause on the last displayed pose. In Compare, the report side fills the
+  viewport for the inspection. Each side keeps its own clip time at the shared
+  playback position.
+- Fit the location while keeping the current direction and projection. Orbit,
+  pan, zoom or change views using a separate camera and history. **Enter**
+  fits the location again. The pinned view stays unchanged.
+- Read the side, version, mesh, primitive, node, face and triangle indices.
+  Step through locations and active instances independently. A yellow outline
+  marks the selected location; a wider cyan outline marks the other face of
+  a pair. Dashes indicate hidden sections. A collapsed face appears as a
+  segment or a point.
+- For UV findings, toggle **3D** and **UV** to see the same triangle in its
+  original coordinate set. Pan and zoom beyond the unit square. Choose
+  **Face 1** or **Face 2** to inspect either participant in an overlap.
+  The two outlines use different widths so both remain visible when they coincide.
+- Use **Ctrl+S** or **Ctrl+Shift+C** to save or copy the highlighted viewport
+  with the current background setting. Controls, measurements and comparison
+  guides stay out of the image.
+- Return to the previous material or diagnostic view, camera history, comparison
+  layout, page, search, filter and copy selection. Playback stays paused.
+
+### Reliability and compatibility
+
+- Prepare the geometry from the displayed copy in the background. Paging uses
+  the same posed vertices. Cancel preparation or retry a failed display without
+  reopening the file. A failed frame keeps the last confirmed selection.
+- Discard stale requests when the file, side, report, pose or layout changes.
+  A rejected export can still be reviewed without marking the previous model.
+- Source checks still evaluate the original geometry. Highlights follow the
+  sampled pose, including supported skinning and morph targets. Animated FBX
+  inspection requires a single stack. Draco and meshopt analysis requires
+  complete uncompressed fallback data.
+- Existing bookmarks, the local review profile, favorites and thumbnail cache
+  use the same formats. No migration or new dependencies are required.
+  Install F3D 3.5.0 separately and replace the previous Faska files with the
+  contents of the Windows x64 ZIP.
+
+### Verification
+
+- Checked finding locations on GLB, glTF, OBJ, STL, PLY and FBX samples.
+  Verified all ten rules on a single OBJ by checking face and edge indices
+  and the outlines in ten 3D snapshots and four UV snapshots.
+- Inspected an animated overlap on side B, returned to the original wipe
+  and verified that both the viewport PNG and the JSON report were byte
+  identical to the originals. Reloading a corrected export removed the pair.
+- Confirmed that 0.4.0.14 and 0.6.0 can restore each other's bookmarks.
+  Compared the review profile and reports across a round trip to 0.5.0.
+- Tested keyboard navigation and both interface languages at the minimum
+  and default window sizes, with light and dark themes. Verified cancellation,
+  retry after a failed frame, and the absence of new frames while idle.
+
 ## 0.5.0
 
 Play motion, compare poses and check an export against your project's limits

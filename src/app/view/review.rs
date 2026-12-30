@@ -4,6 +4,7 @@ use crate::app::game::{FIRST, LIMITS, Notice, PAGE, QUERY, Section, TABS};
 use faska::asset::{Metrics, Status};
 use faska::review::display::{amount, number, reading};
 use faska::review::{Limit, Policy, ProfileError};
+mod location;
 
 fn column() -> Div {
     div().flex_none().w_full().flex().flex_col().gap(px(sizes::GAP_Y))
@@ -55,6 +56,9 @@ fn sample(t: &Text, m: &Metrics, ru: bool) -> [(&'static str, u64); 19] {
 
 impl Viewer {
     pub(super) fn review_fields(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> Vec<Div> {
+        if let Some(visit) = &self.locator.visit {
+            return self.location_fields(visit, p, t, lang == Lang::Ru, cx);
+        }
         let g = &self.game;
         let ru = lang == Lang::Ru;
         g.at(TABS, 3, 0);
@@ -188,6 +192,7 @@ impl Viewer {
                 )
                 .focus_handles(vec![self.h(142), self.h(143)])
                 .on_change(cx, |v, side, _, cx| {
+                    v.end_visit();
                     v.game.side = side;
                     v.game.reset_selection();
                     cx.notify();
@@ -404,10 +409,58 @@ impl Viewer {
             if g.reasons {
                 entry = entry.child(note(p, format!("finding-why-{i}"), reason.clone()));
             }
+            g.at(locator::SHOW + slot, 1, body.len());
+            let hint = format!("{} · {}", r.code, r.object);
+            if self.can_locate(i) {
+                entry = entry.child(
+                    row().child(
+                        Button::secondary_at(p, format!("locate-{i}").into(), format!("{}: {hint}", t.locate))
+                            .label(t.locate)
+                            .focus(self.h(locator::SHOW + slot))
+                            .disabled(self.tools.capturing)
+                            .on_click(cx, move |v, w, cx| v.locate(i, w, cx)),
+                    ),
+                );
+            } else {
+                let reason = if g.results[g.side]
+                    .as_ref()
+                    .is_some_and(|r| r.rejected || Some(r.version) != self.versions()[g.side])
+                {
+                    t.locate_version
+                } else if r.places.is_some() {
+                    t.locate_wait
+                } else if r.code.starts_with("budget.") {
+                    t.locate_summary
+                } else if r.status == Status::Skipped {
+                    t.locate_skipped
+                } else {
+                    t.locate_none
+                };
+                entry = entry.child(
+                    row()
+                        .child(
+                            IconButton::at(
+                                p,
+                                format!("why-location-{i}").into(),
+                                Icon::Info,
+                                format!("{}: {hint}", t.locate_why),
+                            )
+                            .focus(self.h(locator::SHOW + slot))
+                            .on_click(cx, move |v, _, cx| {
+                                v.tools.explain = false;
+                                v.game.why = (v.game.why != Some(i)).then_some(i);
+                                v.tools.scroll.scroll_to_item(v.game.focus_row(locator::SHOW + slot));
+                                cx.notify();
+                            }),
+                        )
+                        .when(g.why == Some(i), |d| d.child(div().flex_1().child(note(p, "no-location", reason)))),
+                );
+            }
             body.push(entry);
         }
         if pages > 1 {
             let go = |v: &mut Viewer, page, w: &mut Window, cx: &mut Context<Viewer>| {
+                v.game.why = None;
                 v.game.page = page;
                 w.focus(&v.h(FIRST), cx);
                 v.tools.scroll.scroll_to_item(v.game.focus_row(FIRST) + usize::from(v.tools.explain));

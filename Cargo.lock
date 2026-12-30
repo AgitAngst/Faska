@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "faska"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anvil-gpui",
  "base64",

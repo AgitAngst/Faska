@@ -3,6 +3,7 @@
 mod explorer;
 mod game;
 mod library;
+mod locator;
 mod surface;
 mod text;
 mod tools;
@@ -108,6 +109,7 @@ pub struct Viewer {
     tools: Tools,
     explorer: explorer::Explorer,
     game: game::Game,
+    locator: locator::Locator,
     motion: crate::worker::Motion,
     transport: transport::Transport,
     seek: u64,
@@ -191,6 +193,7 @@ impl Viewer {
             mode: Mode::View,
             appearance: Appearance::default(),
             surface: surface::Inspector::new(),
+            locator: locator::Locator::default(),
             inspect_info: None,
             inspect_scroll: ScrollHandle::default(),
             slider_state: SliderState::new(),
@@ -244,6 +247,7 @@ impl Viewer {
                     return false;
                 }
                 view.closing = true;
+                view.end_visit();
                 view.surface.cancel();
                 view.tools.watch = None;
                 view.tools.rejected = Pair::default();
@@ -366,6 +370,7 @@ impl Viewer {
     }
 
     fn start_load(&mut self, side: Side, path: PathBuf, view: LoadView, cx: &mut Context<Self>) {
+        self.end_visit();
         self.game.clear();
         let start = Instant::now();
         let path = std::path::absolute(&path).unwrap_or(path);
@@ -400,6 +405,7 @@ impl Viewer {
         if self.mode == mode || self.closing {
             return;
         }
+        self.end_visit();
         self.invalidate_navigation();
         self.game.clear();
         if self.mode == Mode::Inspect {
@@ -537,12 +543,20 @@ impl Viewer {
 
     fn fit(&mut self) {
         if self.can_navigate() {
+            if self.locator.visit.is_some() {
+                self.refit_visit(false);
+                return;
+            }
             self.invalidate_navigation();
             self.worker.send(Cmd::Fit { seq: self.seq, revision: self.revision });
         }
     }
 
     fn go_home(&mut self, cx: &mut Context<Self>) {
+        if self.locator.visit.is_some() {
+            self.refit_visit(true);
+            return;
+        }
         if let Some(scene) = &self.scene {
             self.apply_camera(scene.home, cx);
         }
@@ -553,6 +567,17 @@ impl Viewer {
             return;
         }
         self.invalidate_navigation();
+        if let Some(visit) = &mut self.locator.visit {
+            if let Some(mut next) = visit.desired
+                && !next.choice.uv
+                && let Some(cam) = visit.history.pop()
+            {
+                next.camera = cam;
+                self.request_focus(next);
+                cx.notify();
+            }
+            return;
+        }
         if let Some(prev) = self.history.pop()
             && let Some(scene) = &mut self.scene
         {
@@ -563,6 +588,10 @@ impl Viewer {
     }
 
     fn set_view(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.locator.visit.is_some() {
+            self.adjust_visit(Some(name));
+            return;
+        }
         if let Some(scene) = &self.scene {
             let mut cam = scene.state;
             standard_view(&mut cam, name);
@@ -571,13 +600,17 @@ impl Viewer {
     }
 
     fn toggle_pin(&mut self, cx: &mut Context<Self>) {
-        if self.can_navigate() {
+        if self.can_navigate() && self.locator.visit.is_none() {
             self.pin = !self.pin;
             cx.notify();
         }
     }
 
     fn toggle_ortho(&mut self, cx: &mut Context<Self>) {
+        if self.locator.visit.is_some() {
+            self.adjust_visit(None);
+            return;
+        }
         if let Some(scene) = &self.scene {
             let mut cam = scene.state;
             cam.orthographic = !cam.orthographic;
@@ -744,6 +777,10 @@ impl Viewer {
         if !self.can_navigate() {
             return false;
         }
+        if self.locator.visit.is_some() {
+            self.visit_input(input, window, cx);
+            return false;
+        }
         if self.flat_input(input, window, cx) {
             return false;
         }
@@ -817,6 +854,14 @@ impl Viewer {
                 }
                 Evt::Captured(result) => self.finish_capture(result, cx),
                 Evt::ReviewReady => self.receive_review(),
+                Evt::Frozen { ticket, motion } => {
+                    if ticket.versions == self.versions() {
+                        self.accept_motion(*motion);
+                        self.refresh_transport(window, cx);
+                        self.prepare_visit(ticket, cx);
+                    }
+                }
+                Evt::Highlighted { stamp, result } => self.confirm_visit(stamp, result, window, cx),
                 Evt::Surface { id, version, settings, result } => {
                     self.accept_surface(id, version, settings, result, cx)
                 }
@@ -900,7 +945,8 @@ impl Viewer {
             cx.stop_propagation();
             return;
         }
-        if self.surface_key(key.key.as_str(), key.modifiers.shift, cx)
+        if self.visit_key(key.key.as_str())
+            || self.surface_key(key.key.as_str(), key.modifiers.shift, cx)
             || self.motion_key(key.key.as_str(), key.modifiers.shift)
         {
             cx.stop_propagation();

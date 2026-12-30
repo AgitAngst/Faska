@@ -41,6 +41,7 @@ impl Viewer {
             .chain(68..tools::BOOK_FIRST + tools::PAGE)
             .chain(100..180)
             .chain(explorer::OPEN..=explorer::REMOVE)
+            .chain(super::locator::SHOW..FOCUS_COUNT)
         {
             cx.on_focus(&self.focus[index], window, move |this, w, cx| {
                 if w.last_input_was_keyboard() && this.tools.panel.is_some() {
@@ -67,6 +68,7 @@ impl Viewer {
                         explorer::REFRESH => scroll.scroll_to_item(offset + 1),
                         explorer::APPLY => scroll.scroll_to_item(offset + 2),
                         explorer::REMOVE => scroll.scroll_to_item(offset + 3),
+                        super::locator::SHOW.. => scroll.scroll_to_item(this.game.focus_row(index) + offset),
                         tools::BOOK_FIRST.. => scroll.scroll_to_item(offset + 2 + index - tools::BOOK_FIRST),
                         _ => scroll.scroll_to_item(0),
                     }
@@ -188,6 +190,7 @@ impl Viewer {
                         .focus(self.h(54))
                         .state(self.divider_slider.clone())
                         .on_change(cx, |v, value, _, cx| {
+                            v.end_visit();
                             v.invalidate_navigation();
                             v.comparison.divider = (value * 100.).round().clamp(0., 10_000.) as u16;
                             v.worker.send(Cmd::Compare(Some(v.comparison)));
@@ -231,6 +234,7 @@ impl Viewer {
             Panel::Capture => (t.capture, t.capture_help, t.capture_info),
             Panel::Bookmarks => (t.bookmarks, t.book_help, t.book_info),
             Panel::Animation => (t.animation, t.motion_help, t.motion_info),
+            Panel::Review if self.locator.visit.is_some() => (t.game_check, t.locate_help, t.locate_info),
             Panel::Review => (t.game_check, t.game_help, t.game_info),
             Panel::Explorer => (t.explorer, t.explorer_help, t.explorer_info),
         };
@@ -246,6 +250,7 @@ impl Viewer {
         header =
             header.child(div().flex_1().child(Title::sized(p, "tool-title", title, typography::DIALOG_TITLE.size)));
         let info = IconButton::new(p, "tool-help", Icon::Info, label).focus(self.h(62)).on_click(cx, |v, _, cx| {
+            v.game.why = None;
             v.tools.explain ^= true;
             v.tools.scroll.scroll_to_item(0);
             cx.notify();

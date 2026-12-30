@@ -1,7 +1,7 @@
 //! Окно Anvil. Интерактивные элементы вынесены за границы нативной поверхности.
 
 use super::{
-    InspectKind, LoadState, Mode, Viewer, explorer,
+    InspectKind, LoadState, Mode, Viewer, explorer, locator,
     text::{self, Text},
     tools::{self, BookAction, Panel},
 };
@@ -47,7 +47,7 @@ const INFO_LIGHT: usize = 39;
 const INSPECT_HOME: usize = 40;
 const INSPECT_RESET: usize = 41;
 const COPY_PATH: usize = 42;
-pub(super) const FOCUS_COUNT: usize = explorer::REMOVE + 1;
+pub(super) const FOCUS_COUNT: usize = locator::END;
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".", env!("FASKA_BUILD"));
 const CUBE_SIDE: f64 = 52.0;
 const CUBE_BOX: f32 = 96.0;
@@ -211,7 +211,11 @@ impl Viewer {
                 ));
             }
         }
-        let orthographic = self.scene.as_ref().is_some_and(|scene| scene.state.orthographic);
+        let visit = self.locator.visit.as_ref();
+        let focus = self.locator.shown();
+        let orthographic = focus
+            .map(|f| f.camera.orthographic)
+            .unwrap_or_else(|| self.scene.as_ref().is_some_and(|scene| scene.state.orthographic));
         row()
             .id("toolbar")
             .role(Role::Toolbar)
@@ -252,14 +256,14 @@ impl Viewer {
                 Toggle::new(p, "pin-view", t.pin_hint, self.pin)
                     .focus(self.h(9))
                     .label(t.pin)
-                    .disabled(!ready)
+                    .disabled(!ready || visit.is_some())
                     .on_click(cx, |this, _, cx| this.toggle_pin(cx)),
             )
             .child(
                 Toggle::new(p, "ortho", t.ortho_hint, orthographic)
                     .focus(self.h(10))
                     .label(t.ortho)
-                    .disabled(!ready)
+                    .disabled(!ready || focus.is_some_and(|f| f.choice.uv))
                     .on_click(cx, |this, _, cx| this.toggle_ortho(cx)),
             )
             .child(
@@ -283,7 +287,11 @@ impl Viewer {
             .child(
                 IconButton::new(p, "undo", Icon::Undo, t.undo_hint)
                     .focus(self.h(12))
-                    .disabled(!ready || self.history.is_empty())
+                    .disabled(
+                        !ready
+                            || visit.map_or_else(|| self.history.is_empty(), |v| v.history.is_empty())
+                            || focus.is_some_and(|f| f.choice.uv),
+                    )
                     .on_click(cx, |this, _, cx| this.undo(cx)),
             )
             .child(
@@ -340,7 +348,12 @@ impl Viewer {
         } else if let Some(length) = self.tools.line.and_then(|line| line.length()) {
             bar = bar.child(mono(p, "distance-status", panels::distance(t, length, lang)).color(p.text));
         } else if self.scene.is_some() {
-            bar = bar.child(note(p, "mouse-hints", t.mouse_hint));
+            let hint = match self.locator.shown() {
+                Some(f) if f.choice.uv => t.locate_uv_hint,
+                Some(_) => t.locate_3d_hint,
+                None => t.mouse_hint,
+            };
+            bar = bar.child(note(p, "mouse-hints", hint));
         }
         if !self.version.is_empty() {
             bar = bar.child(separator(p)).child(mono(p, "runtime", format!("F3D {}", self.version)).color(p.weak));
@@ -1107,6 +1120,7 @@ impl Viewer {
             (t.step_keys, "↑ ↓ / Shift+↑ ↓"),
             (t.motion_keys, "Ctrl+J"),
             (t.game_keys, "Ctrl+G / Ctrl+Shift+G"),
+            (t.locate_keys, "Enter / Esc"),
             (t.report_keys, "Ctrl+Shift+S / Ctrl+C"),
             (t.reload, "F5"),
             (t.photo_keys, "Ctrl+S / Ctrl+Shift+C"),
@@ -1164,6 +1178,16 @@ impl Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // При F5, автообновлении или смене позы кнопка подсветки исчезает.
+        // У оставшегося без родителя фокуса не сработают даже F5 и Esc.
+        if self.locator.visit.is_none()
+            && self.mode != Mode::Folder
+            && !self.help.is_open()
+            && let Some(focus) = window.focused(cx)
+            && self.focus[locator::BACK..].contains(&focus)
+        {
+            window.focus(&self.focus[VIEWPORT], cx);
+        }
         let settings = KitSettings::of(cx);
         let p = settings.palette(window);
         let t = text::get(settings.language);

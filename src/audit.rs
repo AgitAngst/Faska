@@ -5,11 +5,16 @@
 //! [`crate::asset::Finding`] (исходные находки читателя сохраняются первыми).
 //! Допуски и метод оценок — в `docs/guide/audit.md`.
 
-use crate::asset::{Alpha, Asset, Finding, Matrix, Metrics, Mode, Primitive, Report, Status, push_finding};
+use crate::asset::{
+    Alpha, Asset, Example, Finding, MAX_EXAMPLES, Matrix, Metrics, Mode, Places, Primitive, Report, Status, Target,
+    push_finding,
+};
 use std::collections::{BTreeSet, HashMap, HashSet};
 mod deformation;
 mod details;
 mod lod;
+#[cfg(test)]
+mod places_tests;
 
 /// Относительный порог вырождения треугольника: `|cross| / (|e1|*|e2|)`.
 const DEGENERATE_REL: f64 = 1e-12;
@@ -56,8 +61,58 @@ fn transform_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
 }
 
 struct TriGeom {
-    corners: [usize; 3],
-    positions: [usize; 3],
+    id: u32,
+    attributes: [usize; 3],
+}
+
+#[derive(Default)]
+struct Samples {
+    total: u64,
+    examples: Vec<Example>,
+}
+
+impl Samples {
+    fn record(&mut self, triangle: u32, other: u32) {
+        self.total += 1;
+        if self.examples.len() < MAX_EXAMPLES {
+            self.examples.push(Example { triangle, other });
+        }
+    }
+
+    // Порядок обхода HashMap не определён. У каждого ребра своё первое
+    // вхождение, поэтому даже при переполнении отбор однозначен.
+    fn edge(&mut self, first: u32) {
+        self.total += 1;
+        let item = Example { triangle: first / 3, other: first % 3 };
+        if self.examples.len() == MAX_EXAMPLES {
+            if item >= self.examples[MAX_EXAMPLES - 1] {
+                return;
+            }
+            self.examples.pop();
+        }
+        let at = self.examples.partition_point(|e| *e < item);
+        self.examples.insert(at, item);
+    }
+
+    fn attach(self, mut row: Finding, mesh: usize, primitive: usize, set: Option<usize>, target: Target) -> Finding {
+        row.places = Some(std::sync::Arc::new(Places {
+            mesh,
+            primitive,
+            set,
+            target,
+            total: self.total,
+            examples: self.examples.into_boxed_slice(),
+        }));
+        row
+    }
+}
+
+#[derive(Default)]
+struct Edge {
+    first: u32,
+    // Для классификации достаточно различать 1, 2 и больше двух граней.
+    count: u8,
+    forward: u8,
 }
 
 struct PrimInfo {
@@ -332,15 +387,16 @@ fn check_primitive(
 
     // Геометрия треугольников, рёбра, дубли граней, обратные нормали.
     let mut tri_geoms: Vec<TriGeom> = Vec::new();
-    let mut degenerate: u64 = 0;
-    let mut inverted_normals: u64 = 0;
-    let mut duplicate_faces: u64 = 0;
+    let mut degenerate = Samples::default();
+    let mut inverted_normals = Samples::default();
+    let mut duplicate_faces = Samples::default();
     let mut unique = HashMap::<CoordKey, u32>::new();
-    let mut seen_faces: HashSet<[u32; 3]> = HashSet::new();
-    // Для ребра храним число граней и число проходов в порядке возрастания индексов.
-    let mut edges: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+    let mut seen_faces = HashMap::<[u32; 3], u32>::new();
+    let mut edges = HashMap::<(u32, u32), Edge>::new();
 
-    for (_, tri) in prim.triangles().take(MAX_TOPOLOGY) {
+    const { assert!(MAX_TOPOLOGY <= (u32::MAX / 3) as usize) };
+    for (id, (_, tri)) in prim.triangles().take(MAX_TOPOLOGY).enumerate() {
+        let id = id as u32;
         if poll_cancelled(cancelled, counter) {
             return Err("cancelled".to_string());
         }
@@ -377,24 +433,26 @@ fn check_primitive(
             || denom == 0.0
             || cross_mag <= DEGENERATE_REL * denom;
         if is_degenerate {
-            degenerate += 1;
+            degenerate.record(id, 0);
             continue;
         }
         if !prim.uvs.is_empty() {
-            tri_geoms.push(TriGeom { corners: tri, positions: pos_idx });
+            tri_geoms.push(TriGeom { id, attributes: if prim.per_corner { tri } else { pos_idx } });
         }
 
         let mut sorted = keys;
         sorted.sort_unstable();
-        if !seen_faces.insert(sorted) {
-            duplicate_faces += 1;
+        let first = *seen_faces.entry(sorted).or_insert(id);
+        if first != id {
+            duplicate_faces.record(first, id);
         }
-        for &(a, b) in &[(keys[0], keys[1]), (keys[1], keys[2]), (keys[2], keys[0])] {
+        for k in 0..3 {
+            let (a, b) = (keys[k], keys[(k + 1) % 3]);
             let (lo, hi, forward) = if a <= b { (a, b, true) } else { (b, a, false) };
-            let entry = edges.entry((lo, hi)).or_insert((0, 0));
-            entry.0 += 1;
+            let entry = edges.entry((lo, hi)).or_insert(Edge { first: id * 3 + k as u32, ..Default::default() });
+            entry.count = entry.count.saturating_add(1);
             if forward {
-                entry.1 += 1;
+                entry.forward = entry.forward.saturating_add(1);
             }
         }
 
@@ -406,89 +464,84 @@ fn check_primitive(
                 finite3(n) && n[0] * cr[0] + n[1] * cr[1] + n[2] * cr[2] < -DEGENERATE_REL * cross_mag
             })
         {
-            inverted_normals += 1;
+            inverted_normals.record(id, 0);
         }
     }
     drop(unique);
     drop(seen_faces);
 
-    if degenerate > 0 {
-        err(
-            findings,
-            "geometry.degenerate_face",
-            degenerate,
-            "faces",
-            "Треугольники с нулевой площадью (совпадающие или коллинеарные вершины).".into(),
-            "Triangles with zero area (coincident or collinear vertices).".into(),
-        );
-    }
-    if duplicate_faces > 0 {
-        warn(
-            findings,
-            "geometry.duplicate_face",
-            duplicate_faces,
-            "faces",
-            "Повторяющиеся грани с тем же набором вершин; проверьте дублирование поверхности.".into(),
-            "Repeated faces with the same vertex set; check for duplicated surface.".into(),
-        );
-    }
-    if inverted_normals > 0 {
-        warn(
-            findings,
-            "surface.normals_inverted",
-            inverted_normals,
-            "faces",
-            "Сохранённые нормали противоположны геометрическим нормалям граней.".into(),
-            "Stored normals oppose the geometric face normals.".into(),
-        );
-    }
+    let mut located = |status, code: &str, samples: Samples, target, ru: &str, en: &str| {
+        if samples.total != 0 {
+            let unit = if target == Target::Edge { "edges" } else { "faces" };
+            let row = Finding::new(status, code, &object, ru, en).with_value(samples.total, unit);
+            push_finding(findings, samples.attach(row, mi, pi, None, target));
+        }
+    };
+    located(
+        Status::Error,
+        "geometry.degenerate_face",
+        degenerate,
+        Target::Face,
+        "Треугольники с нулевой площадью (совпадающие или коллинеарные вершины).",
+        "Triangles with zero area (coincident or collinear vertices).",
+    );
+    located(
+        Status::Warning,
+        "geometry.duplicate_face",
+        duplicate_faces,
+        Target::Duplicate,
+        "Повторяющиеся грани с тем же набором вершин; проверьте дублирование поверхности.",
+        "Repeated faces with the same vertex set; check for duplicated surface.",
+    );
+    located(
+        Status::Warning,
+        "surface.normals_inverted",
+        inverted_normals,
+        Target::Face,
+        "Сохранённые нормали противоположны геометрическим нормалям граней.",
+        "Stored normals oppose the geometric face normals.",
+    );
     if has_faces && triangles_metric <= MAX_TOPOLOGY as u64 {
-        let mut open: u64 = 0;
-        let mut nonmanifold: u64 = 0;
-        let mut winding: u64 = 0;
-        for &(count, forward) in edges.values() {
+        let mut open = Samples::default();
+        let mut nonmanifold = Samples::default();
+        let mut winding = Samples::default();
+        for &Edge { first, count, forward } in edges.values() {
             if poll_cancelled(cancelled, counter) {
                 return Err("cancelled".into());
             }
             if count == 1 {
-                open += 1;
+                open.edge(first);
             } else if count > 2 {
-                nonmanifold += 1;
+                nonmanifold.edge(first);
             } else if forward != 1 {
                 // Две грани идут по ребру в одну сторону: обход несогласован.
-                winding += 1;
+                winding.edge(first);
             }
         }
-        if open > 0 {
-            warn(
-                findings,
-                "topology.open_edge",
-                open,
-                "edges",
-                "Рёбра, принадлежащие только одной грани: поверхность разомкнута.".into(),
-                "Edges belonging to a single face: the surface is open.".into(),
-            );
-        }
-        if nonmanifold > 0 {
-            err(
-                findings,
-                "topology.nonmanifold_edge",
-                nonmanifold,
-                "edges",
-                "Рёбра с более чем двумя гранями: поверхность не является многообразием.".into(),
-                "Edges shared by more than two faces: the surface is not a manifold.".into(),
-            );
-        }
-        if winding > 0 {
-            err(
-                findings,
-                "topology.winding",
-                winding,
-                "edges",
-                "Соседние грани проходят по общему ребру в одну сторону: обход несогласован.".into(),
-                "Adjacent faces traverse their shared edge in the same direction: winding is inconsistent.".into(),
-            );
-        }
+        located(
+            Status::Warning,
+            "topology.open_edge",
+            open,
+            Target::Edge,
+            "Рёбра, принадлежащие только одной грани: поверхность разомкнута.",
+            "Edges belonging to a single face: the surface is open.",
+        );
+        located(
+            Status::Error,
+            "topology.nonmanifold_edge",
+            nonmanifold,
+            Target::Edge,
+            "Рёбра с более чем двумя гранями: поверхность не является многообразием.",
+            "Edges shared by more than two faces: the surface is not a manifold.",
+        );
+        located(
+            Status::Error,
+            "topology.winding",
+            winding,
+            Target::Edge,
+            "Соседние грани проходят по общему ребру в одну сторону: обход несогласован.",
+            "Adjacent faces traverse their shared edge in the same direction: winding is inconsistent.",
+        );
     }
 
     drop(edges);
@@ -671,83 +724,80 @@ fn check_primitive(
             continue;
         }
 
-        let mut outside: u64 = 0;
-        let mut mirrored: u64 = 0;
-        let mut degenerate_uv: u64 = 0;
-        let mut uv_tris: Vec<[[f64; 2]; 3]> = Vec::new();
+        let mut outside = Samples::default();
+        let mut mirrored = Samples::default();
+        let mut degenerate_uv = Samples::default();
+        let mut uv_tris = Vec::new();
         for tg in &tri_geoms {
             if poll_cancelled(cancelled, counter) {
                 return Err("cancelled".into());
             }
-            let mut uvs = [[0.0; 2]; 3];
-            for k in 0..3 {
-                uvs[k] = set[attr_index(tg.corners[k], tg.positions[k])];
-            }
+            let uvs = tg.attributes.map(|i| set[i]);
             if uvs.iter().any(|uv| {
                 uv[0] < -UV_OUTSIDE_TOL
                     || uv[0] > 1.0 + UV_OUTSIDE_TOL
                     || uv[1] < -UV_OUTSIDE_TOL
                     || uv[1] > 1.0 + UV_OUTSIDE_TOL
             }) {
-                outside += 1;
+                outside.record(tg.id, 0);
             }
             let a = [uvs[1][0] - uvs[0][0], uvs[1][1] - uvs[0][1]];
             let b = [uvs[2][0] - uvs[0][0], uvs[2][1] - uvs[0][1]];
             let cross2 = a[0] * b[1] - a[1] * b[0];
             let denom = (a[0] * a[0] + a[1] * a[1]).sqrt() * (b[0] * b[0] + b[1] * b[1]).sqrt();
             if denom == 0.0 || cross2.abs() <= DEGENERATE_REL * denom {
-                degenerate_uv += 1;
+                degenerate_uv.record(tg.id, 0);
                 continue;
             }
             if cross2 < 0.0 {
                 // Отрицательная ориентированная площадь UV при виде с лицевой
                 // стороны грани — признак зеркального острова (метрика профиля).
-                mirrored += 1;
+                mirrored.record(tg.id, 0);
             }
-            uv_tris.push(uvs);
+            uv_tris.push((tg.id, uvs));
         }
-        metrics.uv_outside += outside;
-        metrics.uv_mirrored += mirrored;
-        if degenerate_uv > 0 {
-            push_finding(
-                findings,
-                Finding::new(
-                    Status::Warning,
-                    "surface.uv_degenerate",
-                    set_object.clone(),
-                    "Острова UV с нулевой площадью при невырожденных гранях геометрии.",
-                    "UV islands with zero area on non-degenerate geometry faces.",
-                )
-                .with_value(degenerate_uv, "faces"),
-            );
+        metrics.uv_outside += outside.total;
+        metrics.uv_mirrored += mirrored.total;
+        if degenerate_uv.total > 0 {
+            let row = Finding::new(
+                Status::Warning,
+                "surface.uv_degenerate",
+                set_object.clone(),
+                "Острова UV с нулевой площадью при невырожденных гранях геометрии.",
+                "UV islands with zero area on non-degenerate geometry faces.",
+            )
+            .with_value(degenerate_uv.total, "faces");
+            push_finding(findings, degenerate_uv.attach(row, mi, pi, Some(si), Target::Face));
         }
         let (pairs, skipped) = count_uv_overlaps(&uv_tris, uv_pair_budget, cancelled, counter)?;
-        metrics.uv_overlaps += pairs;
-        for (code, count, unit, ru, en) in [
+        metrics.uv_overlaps += pairs.total;
+        for (code, samples, target, ru, en) in [
             (
                 "surface.uv_outside",
                 outside,
-                "faces",
+                Target::Face,
                 "UV за пределами 0–1. Проверьте повтор текстуры.",
                 "UVs outside 0–1. Check texture tiling.",
             ),
             (
                 "surface.uv_mirrored",
                 mirrored,
-                "faces",
+                Target::Face,
                 "Отрицательная ориентация UV. Проверьте зеркальные острова.",
                 "Negative UV orientation. Check mirrored islands.",
             ),
             (
                 "surface.uv_overlap",
                 pairs,
-                "pairs",
+                Target::Overlap,
                 "UV перекрываются по площади. Проверьте совместное использование участков карты.",
                 "UVs overlap in area. Check whether these faces should share a texture region.",
             ),
         ] {
-            if count > 0 {
-                push_finding(findings, Finding::new(Status::Passed, code, &set_object, ru, en).with_value(count, unit));
+            if samples.total > 0 {
+                let unit = if target == Target::Overlap { "pairs" } else { "faces" };
+                let row = Finding::new(Status::Passed, code, &set_object, ru, en).with_value(samples.total, unit);
+                push_finding(findings, samples.attach(row, mi, pi, Some(si), target));
             }
         }
         if skipped {
@@ -771,19 +821,20 @@ fn check_primitive(
 /// даёт площадь пересечения ноль и не считается. Возвращает число пар
 /// и признак пропуска из-за исчерпанного бюджета сравнений.
 fn count_uv_overlaps(
-    tris: &[[[f64; 2]; 3]],
+    tris: &[(u32, [[f64; 2]; 3])],
     budget: &mut usize,
     cancelled: &dyn Fn() -> bool,
     counter: &mut u64,
-) -> Result<(u64, bool), String> {
+) -> Result<(Samples, bool), String> {
     let n = tris.len();
+    let mut pairs = Samples::default();
     if n < 2 || *budget == 0 {
-        return Ok((0, n >= 2 && *budget == 0));
+        return Ok((pairs, n >= 2 && *budget == 0));
     }
     // Сортировка по началу проекции. Остановка на правом крае исключает
     // остальные пары, длинный треугольник не занимает тысячи ячеек.
     let mut boxes = Vec::with_capacity(n);
-    for (i, tri) in tris.iter().enumerate() {
+    for (i, (_, tri)) in tris.iter().enumerate() {
         if poll_cancelled(cancelled, counter) {
             return Err("cancelled".into());
         }
@@ -794,7 +845,6 @@ fn count_uv_overlaps(
         boxes.push((lo, hi, bottom, top, i));
     }
     boxes.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.4.cmp(&b.4)));
-    let mut pairs = 0;
     // Ограничиваем и перебор соседних проекций, и собственно отсечения.
     let mut steps = budget.saturating_mul(32);
     for (p, &(_, hi, bottom, top, i)) in boxes.iter().enumerate() {
@@ -817,8 +867,8 @@ fn count_uv_overlaps(
                 return Ok((pairs, true));
             }
             *budget -= 1;
-            if triangles_overlap_area(tris[i], tris[j]) {
-                pairs += 1;
+            if triangles_overlap_area(tris[i].1, tris[j].1) {
+                pairs.record(tris[i].0, tris[j].0);
             }
         }
     }
@@ -1684,12 +1734,17 @@ mod tests {
             let x = i as f64 / 100.;
             tris.push([[x, 2.], [x + 0.001, 2.], [x, 3.]]);
         }
+        let tris: Vec<_> = (0..).zip(tris).collect();
+        let count = |tris: &[_], left: &mut usize| {
+            let (pairs, skipped) = count_uv_overlaps(tris, left, no_cancel(), &mut 0).unwrap();
+            (pairs.total, skipped)
+        };
         let mut left = 1000;
-        assert_eq!(count_uv_overlaps(&tris, &mut left, no_cancel(), &mut 0).unwrap(), (1, false));
+        assert_eq!(count(&tris, &mut left), (1, false));
         let mut left = 3;
-        assert_eq!(count_uv_overlaps(&[tris[0]; 3], &mut left, no_cancel(), &mut 0).unwrap(), (3, false));
+        assert_eq!(count(&[tris[0]; 3], &mut left), (3, false));
         assert_eq!(left, 0);
-        assert_eq!(count_uv_overlaps(&[tris[0]; 4], &mut 3, no_cancel(), &mut 0).unwrap(), (3, true));
+        assert_eq!(count(&[tris[0]; 4], &mut 3), (3, true));
         assert!(count_uv_overlaps(&tris, &mut 100, &|| true, &mut 0).is_err());
     }
 

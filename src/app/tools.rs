@@ -233,6 +233,7 @@ impl Viewer {
     }
 
     pub(super) fn sync_comparison(&mut self, cx: &mut Context<Self>) {
+        self.end_visit();
         self.worker.send(Cmd::Compare((self.mode == Mode::Compare).then_some(self.comparison)));
         if let Some(path) = self.selected_scene().map(|scene| scene.path.clone()) {
             self.index_folder(&path, cx);
@@ -269,6 +270,7 @@ impl Viewer {
         if self.other.is_none() || self.tools.pending() || self.mode != Mode::Compare {
             return;
         }
+        self.end_visit();
         self.invalidate_navigation();
         let state = self.scene.as_ref().unwrap().state;
         std::mem::swap(&mut self.scene, &mut self.other);
@@ -600,6 +602,7 @@ impl Viewer {
         if self.closing || self.selecting || self.tools.pending() || self.tools.capturing {
             return;
         }
+        self.end_visit();
         if matches!(action, Action::Play(true)) {
             self.tools.measuring = false;
             self.tools.aim = None;
@@ -684,11 +687,12 @@ impl Viewer {
             view: View { camera: self.scene.as_ref()?.state, appearance: self.appearance, background: self.last_bg? },
             pose: (!self.motion.player.playing).then_some(self.motion.pose),
             surface: self.surface.shown,
+            highlight: self.locator.stamp(),
         })
     }
 
     pub(super) fn capture(&mut self, to_file: bool, cx: &mut Context<Self>) {
-        if !self.can_navigate() || self.tools.capturing {
+        if !self.can_navigate() || self.tools.capturing || self.locator.busy() {
             return;
         }
         let Some(stamp) = self.stamp() else {
@@ -700,7 +704,8 @@ impl Viewer {
         self.tools.capturing = true;
         self.invalidate_navigation();
         if to_file {
-            let path = &self.scene.as_ref().unwrap().path;
+            let side = stamp.highlight.map_or(Side::A, |s| s.ticket.side);
+            let path = self.scene_for(side).unwrap().path.clone();
             let name = format!("{}-view.png", path.file_stem().unwrap_or_default().to_string_lossy());
             self.selecting = true;
             self.update_visibility();
@@ -738,6 +743,8 @@ impl Viewer {
         if self.tools.capturing {
             return;
         }
+        self.end_visit();
+        self.game.why = None;
         self.invalidate_navigation();
         if next == Some(Panel::Measure) && self.surface.flat() {
             self.leave_surface();
@@ -946,6 +953,10 @@ impl Viewer {
         if key == "escape" && self.tools.panel.is_some() && !self.only {
             if self.tools.explain {
                 self.tools.explain = false;
+                cx.notify();
+            } else if self.locator.visit.is_some() {
+                self.back_to_findings(w, cx);
+            } else if self.tools.panel == Some(Panel::Review) && self.game.why.take().is_some() {
                 cx.notify();
             } else if self.tools.panel == Some(Panel::Bookmarks) && self.tools.action != BookAction::List {
                 self.book_action(BookAction::List, w, cx);

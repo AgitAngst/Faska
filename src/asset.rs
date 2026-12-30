@@ -380,6 +380,35 @@ impl Status {
     }
 }
 
+/// Вид адреса. Точное правило и единица измерения остаются в строке отчёта.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Face,
+    Edge,
+    Duplicate,
+    Overlap,
+}
+
+/// Номер до отбрасывания непригодных треугольников. Второе число — начало
+/// ребра в обходе (0..3), номер второго треугольника в паре либо ноль.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Example {
+    pub triangle: u32,
+    pub other: u32,
+}
+
+pub const MAX_EXAMPLES: usize = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Places {
+    pub mesh: usize,
+    pub primitive: usize,
+    pub set: Option<usize>,
+    pub target: Target,
+    pub total: u64,
+    pub examples: Box<[Example]>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub status: Status,
@@ -390,6 +419,8 @@ pub struct Finding {
     /// Текст с причиной и рекомендацией. Язык выбирается при выводе.
     pub ru: String,
     pub en: String,
+    /// Только в памяти проверенной версии, вне схемы JSON и текста копии.
+    pub places: Option<Arc<Places>>,
 }
 
 impl Finding {
@@ -408,6 +439,7 @@ impl Finding {
             unit: String::new(),
             ru: ru.into(),
             en: en.into(),
+            places: None,
         }
     }
 

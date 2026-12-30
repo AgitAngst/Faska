@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 mod pose;
 use pose::Pose;
+pub mod highlight;
 
 #[cfg(test)]
 mod tests;

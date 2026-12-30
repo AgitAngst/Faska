@@ -5,6 +5,7 @@ use super::*;
 use faska::surface::{Geometry, Images, Mode, Plane, Settings, Vertex};
 use std::collections::HashMap;
 use std::ffi::c_void;
+mod highlight;
 
 const DEPTH: u32 = 0x0B71;
 const BLEND: u32 = 0x0BE2;
@@ -320,6 +321,14 @@ fn flat(geo: &Geometry, s: Settings, (w, h): (i32, i32), bg: [f32; 3]) {
     let center = |i: usize| (lo[i] + hi[i]) * 0.5 - s.flat.offset[i] * w.min(h) / px;
     let (x, y) = (center(0), center(1));
     let (a, b) = (w / (2. * px), h / (2. * px));
+    uv_grid(x, y, a, b, bg);
+    unsafe {
+        glDrawArrays(TRIANGLES, 0, geo.vertices.len() as i32);
+        glPolygonMode(0x0408, 0x1B02);
+    }
+}
+
+fn uv_grid(x: f64, y: f64, a: f64, b: f64, bg: [f32; 3]) {
     let dark = bg[0] + bg[1] + bg[2] < 1.5;
     unsafe {
         glOrtho(x - a, x + a, y - b, y + b, -1., 1.);
@@ -347,7 +356,5 @@ fn flat(geo: &Geometry, s: Settings, (w, h): (i32, i32), bg: [f32; 3]) {
         glLineWidth(1.5);
         glColor3fv(if dark { [0.38, 0.81, 1.] } else { [0.01, 0.26, 0.64] }.as_ptr());
         glPolygonMode(0x0408, 0x1B01);
-        glDrawArrays(TRIANGLES, 0, geo.vertices.len() as i32);
-        glPolygonMode(0x0408, 0x1B02);
     }
 }

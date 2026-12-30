@@ -1,5 +1,6 @@
 use super::*;
 use crate::asset::{Channel, Clip, IDENTITY, Influence, Local, Mesh, Morph, Node, Skin, UvTransform};
+use highlight::{Choice, Failure};
 
 fn triangle() -> Asset {
     let prim = Primitive {
@@ -128,10 +129,135 @@ fn skinned_and_morphed_geometry_follows_animated_joint_and_parent() {
     });
     let s = Source::new(data.clone(), None, &|| false).unwrap();
     let settings = Settings { mode: Mode::Normals, ..Default::default() };
+    let edges = location(&data, "topology.open_edge");
     for t in [1., 2., 3.] {
         assert_eq!(s.build(settings, &[0], t, &|| false).unwrap().vertices[0].xyz, [t as f32, 1., 0.]);
+        let h = s.highlight(edges.clone(), &[0], t, &|| false).unwrap();
+        assert_eq!(h.mark(Choice::default()).unwrap().primary[0], [t, 1., 0.]);
     }
     data.nodes[2].parent = Some(1);
     let bad = Source::new(data, None, &|| false).unwrap();
     assert_eq!(bad.build(settings, &[0], 1., &|| false).unwrap_err(), Error::Pose);
+}
+
+fn location(asset: &Asset, code: &str) -> std::sync::Arc<crate::asset::Places> {
+    crate::audit::check(asset, &|| false)
+        .unwrap()
+        .findings
+        .into_iter()
+        .find(|r| r.code == code)
+        .unwrap_or_else(|| panic!("{code}"))
+        .places
+        .unwrap()
+}
+
+#[test]
+fn active_nodes_use_the_same_local_edge_and_untransformed_uvs() {
+    let mut a = triangle();
+    a.nodes.push(Node { active: false, mesh: Some(0), ..Default::default() });
+    let mut reflected = a.nodes[0].clone();
+    reflected.world[0] = -1.;
+    reflected.world[12] = 4.;
+    a.nodes.push(reflected);
+    let p = &mut a.meshes[0].primitives[0];
+    p.per_corner = true;
+    p.indices = vec![2, 1, 0];
+    let s = Source::new(a, None, &|| false).unwrap();
+    let edges = location(&s.asset, "topology.open_edge");
+    let h = s.highlight(edges.clone(), &[], 0., &|| false).unwrap();
+    assert_eq!(h.instances.iter().map(|i| i.node).collect::<Vec<_>>(), [0, 2]);
+    assert_eq!(h.locations[1].edge, Some([1, 2]));
+    let mut choice = Choice { place: 1, ..Default::default() };
+    assert_eq!(h.mark(choice).unwrap().primary[..2], [[1., 0., 0.], [0.; 3]]);
+    choice.instance = 1;
+    assert_eq!(h.mark(choice).unwrap().primary[..2], [[3., 0., 0.], [4., 0., 0.]]);
+    let uv = location(&s.asset, "surface.uv_outside");
+    assert_eq!(uv.set, Some(2));
+    let h = s.highlight(uv, &[], 0., &|| false).unwrap();
+    assert_eq!(h.uv.len(), 3);
+    let mut choice = Choice { instance: 1, ..Default::default() };
+    assert_eq!(h.mark(choice).unwrap().primary[0], [4., 1., 0.]);
+    choice.uv = true;
+    assert_eq!(h.mark(choice).unwrap().primary, [[-1., 0., 0.], [1.5, 0., 0.], [0., 0.5, 0.]]);
+    assert_eq!(s.highlight(edges, &[], 0., &|| true).unwrap_err(), Failure::Surface(Error::Cancelled));
+}
+
+#[test]
+fn unavailable_instance_index_coordinate_set_and_pose_are_distinct() {
+    let mut s = Source::new(triangle(), None, &|| false).unwrap();
+    let places = location(&s.asset, "surface.uv_outside");
+    let reason = |s: &Source| s.highlight(places.clone(), &[], 0., &|| false).unwrap_err();
+    assert_eq!(s.highlight(places.clone(), &[1], 0., &|| false).unwrap_err(), Failure::Surface(Error::Pose));
+    s.asset.meshes[0].primitives[0].uvs.clear();
+    assert_eq!(reason(&s), Failure::Surface(Error::Uv));
+    s.asset.meshes[0].primitives[0].positions[0][0] = f64::NAN;
+    assert_eq!(reason(&s), Failure::Coordinate);
+    s.asset.meshes[0].primitives[0].indices = vec![9, 0, 1];
+    assert_eq!(reason(&s), Failure::Index);
+    s.asset.nodes[0].active = false;
+    assert_eq!(reason(&s), Failure::Instance);
+    assert_eq!(Source::new(s.asset, None, &|| false).unwrap_err(), Error::Geometry);
+}
+
+#[test]
+fn focus_fits_a_point_an_edge_and_a_face_without_changing_projection_or_direction() {
+    use crate::camera::CamState;
+    for factor in [0.0001, 100_000.] {
+        for code in ["geometry.degenerate_face", "topology.open_edge", "surface.normals_inverted"] {
+            let mut a = triangle();
+            let p = &mut a.meshes[0].primitives[0];
+            for v in &mut p.positions {
+                *v = scale(*v, factor);
+            }
+            p.indices = vec![0, 1, 2, 2, 2, 2];
+            let places = location(&a, code);
+            let h = Source::new(a, None, &|| false).unwrap().highlight(places, &[], 0., &|| false).unwrap();
+            let points = h.mark(Choice::default()).unwrap().primary;
+            for size in [(1080, 240), (240, 1080)] {
+                for orthographic in [false, true] {
+                    let mut original = CamState::new([8., 4., 5.], [0.; 3], [0., 1., 0.], 33.);
+                    original.orthographic = orthographic;
+                    let cam = h.focus(Choice::default(), original, size).unwrap().camera;
+                    assert_eq!(cam.orthographic, orthographic);
+                    assert!(dot(cam.forward(), original.forward()) > 0.9999999);
+                    for p in points {
+                        let (x, y) = cam.project(p, f64::from(size.0) / f64::from(size.1)).unwrap();
+                        assert!((0.09..0.91).contains(&x) && (0.09..0.91).contains(&y));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshots_keep_source_faces_edges_and_corner_uvs_after_original_is_removed() {
+    let dir = std::env::temp_dir().join(format!("faska-highlight-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for (name, text) in [
+        ("edge.obj", "v 0 0 0\nv 2 0 0\nv 0 1 0\nvt 0 0\nvt 2 0\nvt 0 1\nf 1/2 2/1 3/3\n"),
+        (
+            "edge.stl",
+            "solid plate\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 2 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid plate\n",
+        ),
+        (
+            "edge.ply",
+            "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nproperty list uchar float texcoord\nend_header\n0 0 0\n2 0 0\n0 1 0\n3 0 1 2 6 2 0 0 0 0 1\n",
+        ),
+    ] {
+        let file = dir.join(name);
+        std::fs::write(&file, text).unwrap();
+        let snapshot = crate::resources::prepare(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let s = Source::load(&snapshot, &|| false).unwrap();
+        let h = s.highlight(location(&s.asset, "topology.open_edge"), &[], 0., &|| false).unwrap();
+        assert_eq!(h.locations[0].face.number, 0);
+        assert_eq!(h.locations[0].edge, Some([0, 1]));
+        assert_eq!(h.mark(Choice::default()).unwrap().primary[..2], [[0.; 3], [2., 0., 0.]]);
+        if !name.ends_with(".stl") {
+            let h = s.highlight(location(&s.asset, "surface.uv_outside"), &[], 0., &|| false).unwrap();
+            assert_eq!(h.uv, [[2., 0.], [0., 0.], [0., 1.]]);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

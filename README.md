@@ -71,7 +71,15 @@ with light, dark and system themes.
    texture size and estimated memory, bones and influences per vertex. You can
    also require explicit LODs and check UV coverage, overlap and mirroring.
    A blank limit is off; zero is a limit. Saving rechecks both sides in memory.
-4. **Share the results.** In Findings, use **Ctrl+F** to filter and **Ctrl+C**
+4. **Find the problem.** In Findings, choose **Show on model** under a face,
+   edge, normal or UV finding. Playback pauses on the displayed pose. Step
+   through locations and mesh instances, switch between **3D** and **UV**, or
+   select either face of a UV overlap. Yellow marks the selection; a wider
+   cyan outline marks the other face. Dashes show hidden sections.
+   **Back to findings** or **Esc** returns to the same row, view and selection.
+   Playback stays paused. A row can hold up to 64 examples; the count
+   includes every case found.
+5. **Share the results.** In Findings, use **Ctrl+F** to filter and **Ctrl+C**
    outside the search box to copy selected rows. **Ctrl+Shift+S** writes all
    results and the profile to a new JSON file, omitting full source paths.
 
@@ -102,7 +110,8 @@ for details in Russian.
   the crosshair and **Enter** to pick a point. **Esc** ends picking.
 - **Ctrl+S** saves the current viewport as a new PNG. **Ctrl+Shift+C** copies the
   image to the Windows clipboard. For a transparent background, enable it in
-  **Tools → Snapshot**. Both commands exclude controls and measurement markers.
+  **Tools → Snapshot**. Both commands include the current finding highlight
+  and exclude controls and measurement markers.
 
 ## File Explorer and local data
 

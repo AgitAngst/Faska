@@ -11,7 +11,7 @@ title: Faska — план разработки
 
 Первые пять этапов и переименование в Faska завершены. Действующие требования собраны
 в [основных спецификациях](openspec/specs/), исходные решения и задачи — в [архиве OpenSpec](openspec/changes/archive/).
-На согласовании — [шестой этап](#шестой-этап--показать-ошибки-на-модели-целевая-версия-060).
+В 0.6.0 добавлен [переход от отчёта к модели](#шестой-этап--показать-ошибки-на-модели-версия-060).
 
 ## Первый этап — «Просмотр», целевая версия 0.1.0
 
@@ -100,10 +100,10 @@ title: Faska — план разработки
 5. [Проводник Windows](openspec/specs/explorer-integration/spec.md): выделение исходника и
    дополнительная команда для одной модели. [Как включить и снять команду](docs/guide/usage.md#проводник-windows).
 
-## Шестой этап — «Показать ошибки на модели», целевая версия 0.6.0
+## Шестой этап — «Показать ошибки на модели», версия 0.6.0
 
-Проект изменения OpenSpec: [`add-finding-highlights`](openspec/changes/add-finding-highlights/proposal.md).
-Статус: план на согласовании. [Техническое решение](openspec/changes/add-finding-highlights/design.md)
+Изменение OpenSpec: [`add-finding-highlights`](openspec/changes/add-finding-highlights/proposal.md).
+[Техническое решение](openspec/changes/add-finding-highlights/design.md)
 и [задачи с проверками](openspec/changes/add-finding-highlights/tasks.md).
 
 1. Из [результатов игровой проверки](openspec/changes/add-finding-highlights/specs/game-asset-audit/spec.md)

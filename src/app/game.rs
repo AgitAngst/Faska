@@ -32,6 +32,8 @@ pub(super) enum Notice {
 }
 
 pub(super) struct Game {
+    pub generation: u64,
+    pub why: Option<usize>,
     pub service: Option<Service>,
     pub checking: bool,
     pub rejected: bool,
@@ -54,7 +56,7 @@ pub(super) struct Game {
     pub saving: bool,
     pub message: Option<Notice>,
     loaded: bool,
-    positions: [Cell<usize>; 180 - TABS],
+    positions: [Cell<usize>; view::FOCUS_COUNT - TABS],
 }
 
 impl Game {
@@ -93,6 +95,8 @@ impl Game {
             })
         });
         Self {
+            generation: 0,
+            why: None,
             service: None,
             checking: false,
             rejected: false,
@@ -144,12 +148,14 @@ impl Game {
     }
 
     pub fn reset_selection(&mut self) {
+        self.why = None;
         self.page = 0;
         self.selected.clear();
         self.message = None;
     }
 
     pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         if self.checking
             && let Some(service) = &self.service
         {
@@ -169,6 +175,7 @@ impl Game {
     }
 
     pub fn rescore(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.reset_selection();
         let profile = self.template.unwrap_or_default();
         for s in Side::BOTH {
@@ -209,6 +216,7 @@ impl Viewer {
     }
 
     pub(super) fn review_after_load(&mut self) {
+        self.end_visit();
         self.game.clear();
         self.game.rejected =
             self.tools.errors.0.is_some() || (self.mode == Mode::Compare && self.tools.errors.1.is_some());
@@ -246,6 +254,7 @@ impl Viewer {
         if self.tools.pending() || self.closing {
             return;
         }
+        self.end_visit();
         self.game.clear();
         let inputs = Pair(self.review_source(Side::A), self.review_source(Side::B));
         if inputs.0.is_none() && inputs.1.is_none() {
@@ -284,6 +293,8 @@ impl Viewer {
     }
 
     pub(super) fn review_section(&mut self, section: Section, w: &mut Window, cx: &mut Context<Self>) {
+        self.end_visit();
+        self.game.why = None;
         self.game.section = section;
         self.game.message = None;
         self.tools.scroll.scroll_to_item(0);
@@ -380,6 +391,7 @@ impl Viewer {
                 v.game.profile_writing = false;
                 v.game.loaded = true;
                 if result.is_ok() || next.is_none() {
+                    v.end_visit();
                     v.game.template = result;
                     v.fill_limits(result.unwrap_or_default(), w, cx);
                     v.game.rescore();

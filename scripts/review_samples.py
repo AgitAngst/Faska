@@ -39,6 +39,10 @@ def slider(start, end, *, skin):
         primitive = dict(attributes=attributes.copy(), indices=indices, material=i)
         scene["meshes"].append(dict(name=("Slider", "Rail")[i], primitives=[primitive]))
     if skin:
+        # Альтернативный набор координат для проверки перекрытия на B:
+        # углы 0, 2, 3 второго треугольника лежат внутри первого или на его краю.
+        attributes = scene["meshes"][0]["primitives"][0]["attributes"]
+        attributes["TEXCOORD_1"] = add("VEC2", [(0, 0), (1, 0), (1, 1), (.85, .15)])
         nodes.append({"name": "Pivot"})
         scene["scenes"][0]["nodes"].append(2)
         nodes[0]["skin"] = 0
@@ -91,6 +95,8 @@ def generate(root):
     b["buffers"][0]["uri"] = "data:application/octet-stream;base64," + base64.b64encode(data).decode("ascii")
     for folder in ("Before", "After"):
         if folder == "After":
+            plate = b["meshes"][0]["primitives"][0]["attributes"]
+            plate["TEXCOORD_1"] = b["meshes"][1]["primitives"][0]["attributes"]["TEXCOORD_1"]
             b["nodes"].append({"mesh": 1, "translation": [0, 1, 0]})
             b["scenes"][0]["nodes"].append(len(b["nodes"]) - 1)
         (root / folder).mkdir()

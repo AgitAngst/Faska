@@ -3,6 +3,7 @@ use faska::compare::{Display, Segment};
 use std::fs;
 use std::path::Path;
 
+mod highlights;
 mod motion;
 mod surface;
 

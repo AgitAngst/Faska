@@ -27,6 +27,9 @@ pub fn reading(raw: &str, unit: &str, ru: bool) -> String {
         return value;
     }
     if !ru {
+        if raw == "1" && matches!(unit, "pairs" | "faces" | "edges" | "triangles") {
+            return format!("{value} {}", unit.trim_end_matches('s'));
+        }
         return format!("{value} {unit}");
     }
     let label = match unit {
@@ -120,6 +123,8 @@ mod tests {
     fn localized_readings_keep_precision_and_sign() {
         assert_eq!(reading("2000", "edges", true), "рёбра: 2\u{a0}000");
         assert_eq!(reading("1", "faces", true), "грани: 1");
+        assert_eq!(reading("1", "pairs", false), "1 pair");
+        assert_eq!(reading("2", "edges", false), "2 edges");
         assert_eq!(reading("0.125", "s", true), "0,125 с");
         assert_eq!(reading("0.125", "s", false), "0.125 s");
         assert_eq!(reading("", "", false), "");
