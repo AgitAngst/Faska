@@ -9,15 +9,15 @@ title: Faska — план разработки
 Главный сценарий: открыть модель, рассмотреть деталь, закрепить ракурс и перейти
 к соседней версии файла. Исходные файлы остаются без изменений.
 
-Первые пять этапов и переименование в Faska завершены. Действующие требования собраны
+Шесть этапов и переименование в Faska завершены. Действующие требования собраны
 в [основных спецификациях](openspec/specs/), исходные решения и задачи — в [архиве OpenSpec](openspec/changes/archive/).
 В 0.6.0 добавлен [переход от отчёта к модели](#шестой-этап--показать-ошибки-на-модели-версия-060).
 
-## Первый этап — «Просмотр», целевая версия 0.1.0
+## Первый этап — «Просмотр», версия 0.1.0
 
 Изменение OpenSpec: [`add-model-viewer`](openspec/changes/archive/2026-12-29-add-model-viewer/proposal.md).
 Требования: [просмотр](openspec/specs/model-viewing/spec.md) и [камера](openspec/specs/camera-navigation/spec.md).
-Статус: реализовано и проверено на рабочем окне, замеры выполнены.
+[F3D UI 0.1.0.2](https://github.com/AgitAngst/Faska/releases/tag/v0.1.0) проверена на рабочем окне, замеры выполнены.
 Непроверенные случаи перечислены в [HANDOFF.md](HANDOFF.md).
 
 1. Проверить на Windows x64 встраивание F3D в окно Anvil, ввод поверх сцены и выбор
@@ -32,10 +32,10 @@ title: Faska — план разработки
 [архитектура и методика измерений](openspec/changes/archive/2026-12-29-add-model-viewer/design.md),
 [задачи](openspec/changes/archive/2026-12-29-add-model-viewer/tasks.md).
 
-## Второй этап — «Папка», целевая версия 0.2.0
+## Второй этап — «Папка», версия 0.2.0
 
 Изменение OpenSpec: [`add-folder-mode`](openspec/changes/archive/2026-12-29-add-folder-mode/proposal.md).
-Статус: реализовано и архивировано. Требования перенесены в спецификации
+Сборка [F3D UI 0.2.0.4](https://github.com/AgitAngst/Faska/releases/tag/v0.2.0). Требования перенесены в спецификации
 [папки](openspec/specs/folder-browsing/spec.md) и [просмотра](openspec/specs/model-viewing/spec.md).
 
 1. Режим «Папка»: сетка поддерживаемых моделей с миниатюрами, именами и размерами.
@@ -45,12 +45,13 @@ title: Faska — план разработки
 Миниатюры строит отдельный поток со своим движком F3D. Вызовы обоих движков
 сериализованы: кадр просмотра может ждать окончания текущей миниатюры.
 
-## Третий этап — «Осмотр», целевая версия 0.3.0
+## Третий этап — «Осмотр», версия 0.3.0
 
 Изменение OpenSpec: [`add-inspect-mode`](openspec/changes/archive/2026-12-29-add-inspect-mode/proposal.md).
 Требования: [осмотр](openspec/specs/model-inspection/spec.md),
 [камера](openspec/specs/camera-navigation/spec.md), [окно](openspec/specs/model-viewing/spec.md).
-Статус: реализовано и проверено на рабочем окне. Ограничения — в [HANDOFF.md](HANDOFF.md).
+Сборка [F3D UI 0.3.0.6](https://github.com/AgitAngst/Faska/releases/tag/v0.3.0) проверена на рабочем окне.
+Ограничения — в [HANDOFF.md](HANDOFF.md).
 
 1. Вкладка «Осмотр» с управляемой сценой и панелью справа на месте куба.
 2. Выбор «Как в файле» / «Глина», рёбра, сетка пола и яркость света. Пояснения по кнопкам ⓘ.
@@ -60,14 +61,16 @@ title: Faska — план разработки
 ### Публичная версия 0.3.1 — Faska
 
 Изменение OpenSpec: [`rename-to-faska`](openspec/changes/archive/2026-12-29-rename-to-faska/proposal.md).
-Пакет `faska`, приложение `faska.exe`, [название Faska](openspec/specs/model-viewing/spec.md#requirement-название-и-запуск-просмотрщика)
-в шапке и заголовке на обоих языках. С версии 0.3.2 лицензия MIT входит
+С [0.3.1](https://github.com/AgitAngst/Faska/releases/tag/v0.3.1) пакет называется `faska`, приложение — `faska.exe`.
+[Название Faska](openspec/specs/model-viewing/spec.md#requirement-название-и-запуск-просмотрщика)
+видно в шапке и заголовке на обоих языках. С [0.3.2](https://github.com/AgitAngst/Faska/releases/tag/v0.3.2) лицензия MIT входит
 в [исходники и архив Windows](openspec/specs/distribution/spec.md).
 Публичное описание, [README](README.md) и [история версий](CHANGELOG.md) — на английском.
 
 ## Четвёртый этап — «Сравнить» и инструменты, версия 0.4.0
 
 Изменение OpenSpec: [`add-comparison-tools`](openspec/changes/archive/2026-12-29-add-comparison-tools/proposal.md).
+Выпущена [Faska 0.4.0.14](https://github.com/AgitAngst/Faska/releases/tag/v0.4.0).
 Проверки — [задачи этапа](openspec/changes/archive/2026-12-29-add-comparison-tools/tasks.md) и [HANDOFF.md](HANDOFF.md).
 
 1. [Пара A/B](openspec/specs/model-comparison/spec.md) в одном окне с общей камерой и историей.
@@ -102,12 +105,14 @@ title: Faska — план разработки
 
 ## Шестой этап — «Показать ошибки на модели», версия 0.6.0
 
-Изменение OpenSpec: [`add-finding-highlights`](openspec/changes/add-finding-highlights/proposal.md).
-[Техническое решение](openspec/changes/add-finding-highlights/design.md)
-и [задачи с проверками](openspec/changes/add-finding-highlights/tasks.md).
+Изменение OpenSpec: [`add-finding-highlights`](openspec/changes/archive/2026-12-30-add-finding-highlights/proposal.md).
+Выпущена [Faska 0.6.0.25](https://github.com/AgitAngst/Faska/releases/tag/v0.6.0).
+[Техническое решение](openspec/changes/archive/2026-12-30-add-finding-highlights/design.md)
+и [задачи с проверками](openspec/changes/archive/2026-12-30-add-finding-highlights/tasks.md).
 
-1. Из [результатов игровой проверки](openspec/changes/add-finding-highlights/specs/game-asset-audit/spec.md)
+1. Из [результатов игровой проверки](openspec/specs/game-asset-audit/spec.md#requirement-переход-от-результата-к-месту-на-модели)
    перейти к конкретной грани, ребру или паре с перекрытием UV на проверенной версии.
-2. [Рассмотреть место](openspec/changes/add-finding-highlights/specs/surface-diagnostics/spec.md)
+2. [Рассмотреть место](openspec/specs/surface-diagnostics/spec.md#requirement-выделение-конкретной-грани-или-ребра)
    на модели и развёртке, переключить пример или экземпляр сетки.
-3. Вернуться к исходному ракурсу, раскладке сравнения и строке отчёта.
+3. [Вернуться](openspec/specs/surface-diagnostics/spec.md#requirement-временный-ракурс-и-возврат-из-подсветки)
+   к исходному ракурсу, раскладке сравнения и строке отчёта.

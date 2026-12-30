@@ -8,6 +8,10 @@ on:
         type: choice
         default: all
         options: [all, ubuntu-24.04, windows-2025]
+      check_f3d_ui:
+        description: Also check the original F3D UI 0.1.0, 0.2.0 and 0.3.0 commits
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,3 +47,22 @@ jobs:
         env:
           FASKA_TEST_RUNNER: ${{ runner.environment }}
         run: cargo test -j 4 --workspace --locked
+      - name: Check historical F3D UI releases
+        if: inputs.check_f3d_ui
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          for revision in \
+            940670c71f61d7193b3c00f71a1c5cf94592db45 \
+            9886484c6093b42ac6d34d9c91e910bc6d2a1a67 \
+            c18de0c4baf2eaa422a1b0e91d3bb19b633415b9; do
+            echo "::group::F3D UI $revision"
+            dir="$RUNNER_TEMP/f3d-ui-$revision"
+            git worktree add --quiet --detach "$dir" "$revision"
+            cargo fmt --manifest-path "$dir/Cargo.toml" --check
+            cargo clippy --manifest-path "$dir/Cargo.toml" -j 4 --all-targets --workspace --locked -- -D warnings
+            cargo test --manifest-path "$dir/Cargo.toml" -j 4 --workspace --locked
+            git worktree remove "$dir"
+            echo "::endgroup::"
+          done
