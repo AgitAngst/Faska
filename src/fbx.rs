@@ -1441,7 +1441,7 @@ pub(crate) fn read_scene(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<(A
 }
 
 #[cfg(test)]
-mod sample;
+pub(crate) mod sample;
 
 #[cfg(test)]
 mod tests {

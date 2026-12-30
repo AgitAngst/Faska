@@ -4,7 +4,7 @@ use super::*;
 use crate::capture;
 use anvil_gpui::Palette;
 use faska::asset::Status;
-use faska::review::{self, Evaluation, Failure, Limit, Profile, ProfileError, Results, Service, Source};
+use faska::review::{self, Evaluation, Limit, Profile, ProfileError, Results, Service, Source};
 
 pub(super) const TABS: usize = 137;
 pub(super) const QUERY: usize = 148;
@@ -55,7 +55,7 @@ pub(super) struct Game {
     pub profile_writing: bool,
     pub saving: bool,
     pub message: Option<Notice>,
-    loaded: bool,
+    pub loaded: bool,
     positions: [Cell<usize>; view::FOCUS_COUNT - TABS],
 }
 
@@ -229,22 +229,15 @@ impl Viewer {
         }
     }
 
-    fn review_source(&self, side: Side) -> Option<Source> {
+    pub(super) fn review_source(&self, side: Side) -> Option<Source> {
         if side == Side::B && self.mode != Mode::Compare {
             return None;
         }
         if self.game.rejected
             && let Some((error, _, pending)) = &self.tools.errors[side]
         {
-            let failure = match error {
-                LoadError::Missing => Failure::Missing,
-                LoadError::Unavailable => Failure::Access,
-                LoadError::Damaged => Failure::Invalid,
-                LoadError::Unsupported => Failure::Unsupported,
-                LoadError::Render => Failure::Display,
-            };
             // Ошибка может указывать на карту, имя в заголовке берём только из запроса.
-            return Some(Source::new(pending.seq, &pending.path, Some(failure), self.tools.rejected[side].clone()));
+            return Some(Source::new(pending.seq, &pending.path, Some(*error), self.tools.rejected[side].clone()));
         }
         let scene = self.scene_for(side)?;
         Some(Source::new(scene.version, &scene.path, None, Some(scene.source.clone())))
@@ -263,18 +256,27 @@ impl Viewer {
         if inputs[self.game.side].is_none() {
             self.game.side = self.game.side.other();
         }
-        if self.game.service.is_none() {
+        self.ensure_review_service();
+        self.game.checking = self.game.service.as_ref().is_some_and(|service| service.submit(inputs));
+        if !self.game.checking {
+            self.game.message = Some(Notice::Failed);
+        }
+    }
+
+    pub(super) fn ensure_review_service(&mut self) {
+        if self.game.service.as_ref().is_some_and(Service::stopped) {
+            if let (Some(run), Some(service)) = (&mut self.batch.run, &self.game.service) {
+                run.receive(service);
+            }
+            self.receive_review();
+            self.game.service = None;
+        }
+        if self.game.service.is_none() && !self.closing {
             let events = self.worker.event_sender();
             self.game.service = Service::notifying(move || {
                 let _ = events.send(Evt::ReviewReady);
             })
             .ok();
-        }
-        if let Some(service) = &self.game.service {
-            self.game.checking = true;
-            service.submit(inputs);
-        } else {
-            self.game.message = Some(Notice::Failed);
         }
     }
 
@@ -283,6 +285,9 @@ impl Viewer {
             self.game.checking = false;
             self.game.results = results;
             self.game.rescore();
+        } else if self.game.checking && self.game.service.as_ref().is_some_and(Service::stopped) {
+            self.game.checking = false;
+            self.game.message = Some(Notice::Failed);
         }
     }
 
@@ -454,10 +459,33 @@ impl Viewer {
         let ru = KitSettings::of(cx).language == Lang::Ru;
         self.game.saving = true;
         self.game.message = None;
+        self.save_json(
+            directory,
+            &default,
+            move || review::export(&results, &profile, ru),
+            |v, message| {
+                v.game.saving = false;
+                v.game.message = message;
+                if v.tools.panel == Some(tools::Panel::Review) {
+                    v.tools.scroll.scroll_to_item(0);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn save_json(
+        &mut self,
+        directory: PathBuf,
+        default: &str,
+        serialize: impl FnOnce() -> Vec<u8> + Send + 'static,
+        finish: impl FnOnce(&mut Viewer, Option<Notice>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.selecting = true;
         self.invalidate_navigation();
         self.update_visibility();
-        let prompt = cx.prompt_for_new_path(&directory, Some(&default));
+        let prompt = cx.prompt_for_new_path(&directory, Some(default));
         let live = self.worker.event_sender();
         cx.spawn(async move |this, cx| {
             let output = prompt.await;
@@ -471,7 +499,7 @@ impl Viewer {
                     cx.background_executor()
                         .spawn(async move {
                             let _live = live;
-                            match capture::write_json(file, &review::export(&results, &profile, ru)) {
+                            match capture::write_json(file, &serialize()) {
                                 Ok(()) => Notice::Saved,
                                 Err(capture::Error::Exists) => Notice::Exists,
                                 Err(_) => Notice::File,
@@ -483,11 +511,7 @@ impl Viewer {
                 _ => Some(Notice::File),
             };
             let _ = this.update(cx, |v, cx| {
-                v.game.saving = false;
-                v.game.message = message;
-                if v.tools.panel == Some(tools::Panel::Review) {
-                    v.tools.scroll.scroll_to_item(0);
-                }
+                finish(v, message);
                 cx.notify();
             });
         })

@@ -10,10 +10,11 @@ use crate::wgl::GlWindow;
 use faska::animation::{Action, Player, Problem, Track};
 use faska::compare::{Comparison, Layout, Pair, Side};
 use faska::resources::{self, Snapshot};
+pub use faska::review::Failure as LoadError;
 use faska::surface;
 use faska::surface::highlight::{Failure as HighlightFailure, Focus, Highlight};
 use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -143,15 +144,6 @@ pub struct Motion {
     pub pose: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoadError {
-    Missing,
-    Unavailable,
-    Unsupported,
-    Damaged,
-    Render,
-}
-
 #[derive(Debug)]
 pub enum Cmd {
     Freeze(Ticket),
@@ -245,9 +237,15 @@ const STOP: u64 = u64::MAX;
 
 type Selection = (Ticket, u64);
 
+#[derive(Default)]
+struct Loads {
+    requested: Pair<u64>,
+    published: Pair<u64>,
+}
+
 #[derive(Clone, Default)]
 struct Latest {
-    loads: Arc<Mutex<Pair<u64>>>,
+    loads: Arc<Mutex<Loads>>,
     seek: Arc<Mutex<u64>>,
     selection: Arc<Mutex<Option<Selection>>>,
 }
@@ -279,23 +277,39 @@ impl Latest {
 
     fn request(&self, side: Side, seq: u64) {
         let mut ids = self.loads.lock().unwrap_or_else(|e| e.into_inner());
-        ids[side] = ids[side].max(seq);
+        ids.requested[side] = ids.requested[side].max(seq);
+    }
+
+    /// После показа кадра окно обязано принять смену сцены, даже если
+    /// пользователь успел уйти из отчёта до разбора сообщения.
+    fn cancel_unpublished(&self, side: Side, seq: u64, next: u64) -> bool {
+        let mut ids = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+        if ids.requested[side] != seq || ids.published[side] == seq {
+            return false;
+        }
+        ids.requested[side] = next;
+        true
     }
 
     fn is(&self, side: Side, seq: u64) -> bool {
-        self.loads.lock().unwrap_or_else(|e| e.into_inner())[side] == seq
+        self.loads.lock().unwrap_or_else(|e| e.into_inner()).requested[side] == seq
     }
 
     fn current(&self) -> u64 {
         let ids = self.loads.lock().unwrap_or_else(|e| e.into_inner());
-        ids.0.max(ids.1)
+        ids.requested.0.max(ids.requested.1)
     }
 
     /// Сериализуем регистрацию запроса с последней проверкой и показом.
     /// Чтение файлов, рендер и разрушение движков всегда вне этого участка.
     fn publish<T>(&self, side: Side, seq: u64, action: impl FnOnce() -> T) -> Option<T> {
-        let ids = self.loads.lock().unwrap_or_else(|e| e.into_inner());
-        (ids[side] == seq && ids.0 != STOP && ids.1 != STOP).then(action)
+        let mut ids = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+        if ids.requested[side] != seq || ids.requested.0 == STOP || ids.requested.1 == STOP {
+            return None;
+        }
+        let result = action();
+        ids.published[side] = seq;
+        Some(result)
     }
 }
 
@@ -311,6 +325,14 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    pub fn cancel_unpublished(&self, side: Side, seq: u64, next: u64) -> bool {
+        if !self.latest.cancel_unpublished(side, seq, next) {
+            return false;
+        }
+        self.send(Cmd::Cancel { side, seq: next });
+        true
+    }
+
     pub fn spawn(parent: isize) -> Self {
         let (cmd, rx) = mpsc::channel();
         let (reader, requests) = mpsc::channel();
@@ -412,15 +434,6 @@ impl Drop for WorkerHandle {
     }
 }
 
-fn io_error(kind: ErrorKind) -> LoadError {
-    match kind {
-        ErrorKind::NotFound => LoadError::Missing,
-        ErrorKind::InvalidData | ErrorKind::UnexpectedEof | ErrorKind::InvalidInput => LoadError::Damaged,
-        ErrorKind::Unsupported => LoadError::Unsupported,
-        _ => LoadError::Unavailable,
-    }
-}
-
 fn read_files(requests: Receiver<Request>, ready: Sender<Cmd>, latest: Latest) {
     while latest.current() != STOP {
         let request = match requests.recv_timeout(Duration::from_millis(50)) {
@@ -432,11 +445,11 @@ fn read_files(requests: Receiver<Request>, ready: Sender<Cmd>, latest: Latest) {
             continue;
         }
         let data = if matches!(request.view, LoadView::RestoreMaterial(_)) {
-            File::open(&request.path).map(|_| None).map_err(|e| (io_error(e.kind()), request.path.clone(), None))
+            File::open(&request.path).map(|_| None).map_err(|e| (LoadError::from(e.kind()), request.path.clone(), None))
         } else {
             resources::prepare_for_view(&request.path, || !latest.is(request.side, request.seq))
                 .map(Some)
-                .map_err(|e| (io_error(e.kind), e.path, e.partial))
+                .map_err(|e| (LoadError::from(e.kind), e.path, e.partial))
         };
         if latest.is(request.side, request.seq)
             && ready.send(Cmd::Prepared(Box::new(Prepared { request, data }))).is_err()
@@ -740,6 +753,19 @@ mod tests {
         assert!(latest.is(Side::A, 1));
         assert_eq!(frames, ['A', 'C']);
         assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn leaving_a_folder_report_cancels_only_an_unpublished_request() {
+        let latest = Latest::default();
+        latest.request(Side::A, 1);
+        assert!(latest.cancel_unpublished(Side::A, 1, 2));
+        assert_eq!(latest.publish(Side::A, 1, || ()), None);
+        latest.request(Side::A, 3);
+        assert!(!latest.cancel_unpublished(Side::A, 1, 4));
+        assert_eq!(latest.publish(Side::A, 3, || ()), Some(()));
+        assert!(!latest.cancel_unpublished(Side::A, 3, 4));
+        assert_eq!(latest.current(), 3);
     }
 
     #[test]

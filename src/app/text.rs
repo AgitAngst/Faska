@@ -376,6 +376,58 @@ messages! {
     adjust_search: "Измените запрос или очистите поиск", "Change the query or clear the search";
     folder_keys_hint: "Стрелки — выбор · Enter — открыть · Ctrl+F — поиск", "Arrows — select · Enter — open · Ctrl+F — search";
     folder_select: "Выбор в папке", "Select in folder";
+    batch_prepare: "Проверить модели…", "Check models…";
+    batch_title: "Проверка моделей", "Check models";
+    batch_summary: "Сводка папки", "Folder summary";
+    batch_back: "К сводке папки", "Back to folder summary";
+    batch_grid: "К сетке", "Back to grid";
+    batch_start: "Начать", "Start";
+    batch_all: "Вся папка", "Entire folder";
+    batch_found: "Найдено", "Found";
+    batch_included: "К проверке", "To check";
+    batch_excluded: "Другой формат", "Other formats";
+    batch_rules: "Лимиты не заданы. Действуют базовые проверки.", "No limits set. Standard checks apply.";
+    batch_info: "Подробнее о проверке папки", "About folder checks";
+    batch_formats: "GLB, glTF 2, OBJ, STL, PLY и FBX · без подпапок", "GLB, glTF 2, OBJ, STL, PLY and FBX · no subfolders";
+    batch_hint: "Проверяются все найденные модели, даже за краем экрана. Список и сохранённые лимиты фиксируются при запуске. Модель и её локальные ресурсы читаются в свою очередь. Проверка исходника не проверяет показ в F3D.", "All matching models are included, even off screen. The list and saved limits are fixed at launch. Each model and its local resources are read at its turn. Source checks do not test rendering in F3D.";
+    batch_count_hint: "Числа в отборе относятся ко всем моделям. Одна модель может попасть в несколько групп. В строке указано число результатов правил. Прочерк — нет данных, ≈ — оценка. Повтор использует лимиты сводки. Отчёт заново читает файл с текущими лимитами. JSON включает весь список после завершения или отмены.", "Filter counts cover all models. A model can belong to several groups. Row counts refer to individual checks. A dash means no data, ≈ an estimate. Recheck uses the original limits. Open report reloads the file with current limits. JSON includes the full list after completion or cancellation.";
+    batch_reading: "Читаем список файлов…", "Reading file list…";
+    batch_favorites: "Для проверки выберите источник «Папка».", "Select Folder to check models.";
+    batch_empty: "Нет подходящих моделей. Измените поиск или откройте другую папку.", "No eligible models. Change the search or open another folder.";
+    batch_profile_busy: "Дождитесь загрузки или сохранения лимитов.", "Wait until the limits are loaded or saved.";
+    batch_profile_damaged: "Профиль повреждён. Можно повторить чтение или проверить без лимитов. Файл сохранится.", "Damaged profile. Retry loading it or check without limits. The file will stay intact.";
+    batch_profile_newer: "Профиль записан более новой версией. Файл останется без изменений.", "The profile was saved by a newer version. The file will stay intact.";
+    batch_without: "Проверить без лимитов", "Check without limits";
+    batch_fallback: "Без лимитов по вашему выбору: профиль не прочитан.", "Limits skipped by choice: the profile could not be read.";
+    batch_replace: "Новая проверка заменит прежнюю сводку.", "Starting a new check replaces the previous summary.";
+    batch_running: "Идёт проверка папки", "Folder check in progress";
+    batch_done: "Готово", "Processed";
+    batch_completed: "Завершено", "Completed";
+    batch_cancelled: "Отменено", "Cancelled";
+    batch_stopping: "Остановка…", "Stopping…";
+    batch_interrupted: "Связь со службой проверки прервана. Готовые результаты сохранены в окне.", "The review service stopped. Completed results remain in this window.";
+    batch_recheck: "Перепроверить", "Recheck";
+    batch_rechecking: "Перепроверка", "Rechecking";
+    batch_open: "Открыть отчёт", "Open report";
+    batch_export: "Сводка в JSON…", "Save summary as JSON…";
+    batch_saved: "Сводка сохранена", "Summary saved";
+    batch_search: "Поиск по сводке папки", "Search folder summary";
+    batch_errors: "С ошибками", "With errors";
+    batch_warnings: "С предупреждениями", "With warnings";
+    batch_skipped: "С пропусками", "With skips";
+    batch_missing: "Без результата", "No result";
+    batch_none: "Нет совпадений. Измените поиск или отбор.", "No matches. Change the search or filter.";
+    batch_status: "Итог", "Status";
+    batch_triangles: "Треугольники", "Triangles";
+    batch_warnings_col: "Предупр.", "Warnings";
+    batch_texture: "RGBA8, МиБ", "RGBA8, MiB";
+    batch_complete: "Все применимые правила проверены", "All applicable checks completed";
+    batch_unknown: "Сверка исходников невозможна: нет полной копии.", "Cannot compare sources: a complete copy is missing.";
+    batch_changed: "Модель или её зависимости изменились с момента проверки папки.", "The model or its dependencies changed since the folder check.";
+    batch_limits_changed: "Лимиты отчёта отличаются от лимитов сводки.", "The report limits differ from the folder summary.";
+    batch_keys: "В папке: проверка / сводка", "In Folder: check models / summary";
+    batch_report_keys: "В сводке: открыть отчёт / сохранить JSON", "In the summary: open report / save JSON";
+    batch_list_hint: "↑↓ — выбор · Enter — отчёт · Ctrl+F — поиск · Esc — к сетке", "↑↓ — select · Enter — report · Ctrl+F — search · Esc — grid";
     inspect: "Осмотр", "Inspect";
     appearance: "Внешний вид", "Appearance";
     original_view: "Как в файле", "Original";
@@ -463,10 +515,10 @@ impl Text {
     pub fn error(&self, code: LoadError) -> &'static str {
         match code {
             LoadError::Missing => self.missing,
-            LoadError::Unavailable => self.unavailable,
+            LoadError::Access => self.unavailable,
             LoadError::Unsupported => self.unsupported,
-            LoadError::Damaged => self.damaged,
-            LoadError::Render => self.render_error,
+            LoadError::Invalid => self.damaged,
+            LoadError::Display => self.render_error,
         }
     }
 }

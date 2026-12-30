@@ -69,6 +69,7 @@ struct SnapshotInner {
     sources: Vec<PathBuf>,
     model_bytes: u64,
     fingerprint: u64,
+    complete_copy: bool,
     clips: Vec<ClipInfo>,
 }
 
@@ -104,6 +105,11 @@ impl Snapshot {
     /// хэши содержимого модели и зависимостей).
     pub fn fingerprint(&self) -> u64 {
         self.inner.fingerprint
+    }
+
+    /// Неполную копию и прямое чтение нельзя использовать для сверки версий.
+    pub fn copy_fingerprint(&self) -> Option<u64> {
+        self.inner.complete_copy.then_some(self.inner.fingerprint)
     }
 
     pub fn clips(&self) -> &[ClipInfo] {
@@ -498,6 +504,7 @@ fn prepare_direct(model_abs: &Path, check: &dyn Fn() -> Result<()>) -> Result<Sn
             sources: vec![model_abs.to_path_buf()],
             model_bytes: model_len,
             fingerprint: hasher.finish(),
+            complete_copy: false,
             clips: Vec::new(),
         }),
     })
@@ -689,6 +696,7 @@ fn prepare_copy(model_abs: &Path, ext: &str, check: &dyn Fn() -> Result<()>, ret
             sources,
             model_bytes: model_len,
             fingerprint: hasher.finish(),
+            complete_copy: issue.is_none(),
             clips,
         }),
     };
@@ -1269,25 +1277,25 @@ fn wavefront_refs(copy: &Path, source: &Path, obj: bool, check: &dyn Fn() -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    struct TestDir(PathBuf);
+    pub(crate) struct TestDir(PathBuf);
     impl TestDir {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!("faska-res-test-{}-{n}-{tag}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
-        fn write(&self, rel: &str, data: &[u8]) -> PathBuf {
+        pub(crate) fn write(&self, rel: &str, data: &[u8]) -> PathBuf {
             let p = self.0.join(rel);
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent).unwrap();
@@ -1302,14 +1310,14 @@ mod tests {
         }
     }
 
-    fn png_1x1() -> Vec<u8> {
+    pub(crate) fn png_1x1() -> Vec<u8> {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD
             .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")
             .unwrap()
     }
 
-    fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
+    pub(crate) fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut jb = json.as_bytes().to_vec();
         while !jb.len().is_multiple_of(4) {

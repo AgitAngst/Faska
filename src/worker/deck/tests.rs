@@ -58,7 +58,7 @@ fn pair_survives_stale_requests_replacement_and_bad_exports() {
         Prepared {
             data: resources::prepare_for_view(path, || false)
                 .map(Some)
-                .map_err(|e| (io_error(e.kind), e.path, e.partial)),
+                .map_err(|e| (LoadError::from(e.kind), e.path, e.partial)),
             request: Request {
                 seq,
                 side,
@@ -129,7 +129,7 @@ fn pair_survives_stale_requests_replacement_and_bad_exports() {
     assert!(!commit(&mut deck, stale, &mut trace));
     assert!(!commit(&mut deck, bad, &mut trace));
     let failed = result(4);
-    assert_eq!(failed.error, Some((LoadError::Damaged, b.clone())));
+    assert_eq!(failed.error, Some((LoadError::Invalid, b.clone())));
     assert_eq!(fs::read(failed.rejected.as_ref().unwrap().path()).unwrap(), b"glTF");
     assert_eq!(failed.scenes.1.as_ref().unwrap().version, 2);
     drop(failed);

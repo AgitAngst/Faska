@@ -17,6 +17,7 @@ pub(super) struct Library {
     pub busy: bool,
     pub error: Option<Error>,
     pub matches: Vec<usize>,
+    pub eligible: usize,
     pub directory_id: u64,
     pub reading: bool,
     pub columns: usize,
@@ -116,6 +117,12 @@ impl Viewer {
             .collect();
         self.folder_sel =
             self.active_path().and_then(|p| indices.iter().position(|&i| entries[i].path == p)).unwrap_or(0);
+        self.library.eligible = self.folder.as_ref().filter(|_| !self.showing_favorites()).map_or(0, |root| {
+            indices
+                .iter()
+                .filter(|&&i| faska::review::folder::Scope::eligible(root, &self.folder_entries[i].path))
+                .count()
+        });
         self.library.matches = indices;
         self.scroll_to_selection();
     }
@@ -208,6 +215,8 @@ impl Viewer {
     }
 
     pub(super) fn choose_source(&mut self, saved: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.batch.page = batch::Page::Grid;
+        self.batch.explain = false;
         self.library.confirm_clear = false;
         self.library.favorites = saved;
         self.query.clear();

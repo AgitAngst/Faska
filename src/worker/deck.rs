@@ -154,7 +154,7 @@ impl<'w> Deck<'w> {
             motion.player.tracks.1 = Track::default();
         }
         if req.side == Side::B && next.0.is_none() {
-            return Err(LoadError::Unavailable);
+            return Err(LoadError::Access);
         }
         let mut view = View { appearance: req.appearance, ..self.view };
         let layout = self.layout(next.1.is_some() || req.side == Side::B);
@@ -175,22 +175,22 @@ impl<'w> Deck<'w> {
             }
             let previous = next[side].as_ref().map(|m| &m.scene);
             let (version, path, source) = if restore {
-                let old = previous.ok_or(LoadError::Unavailable)?;
+                let old = previous.ok_or(LoadError::Access)?;
                 (old.version, old.path.clone(), old.source.clone())
             } else {
-                (req.seq, req.path.clone(), data.clone().ok_or(LoadError::Unavailable)?)
+                (req.seq, req.path.clone(), data.clone().ok_or(LoadError::Access)?)
             };
             if side == req.side
                 && !matches!(req.view, LoadView::Open { .. })
                 && previous.is_none_or(|s| s.path != req.path)
             {
-                return Err(LoadError::Unavailable);
+                return Err(LoadError::Access);
             }
             let mut layer = match self.first.take() {
                 Some(layer) => layer,
-                None => Layer::new(self.window).map_err(|_| LoadError::Render)?,
+                None => Layer::new(self.window).map_err(|_| LoadError::Display)?,
             };
-            if !layer.engine().ok_or(LoadError::Render)?.supports(source.path()) {
+            if !layer.engine().ok_or(LoadError::Display)?.supports(source.path()) {
                 return Err(LoadError::Unsupported);
             }
             let ortho = match req.view {
@@ -199,22 +199,22 @@ impl<'w> Deck<'w> {
             };
             let mut home = layer
                 .load(source.path(), version, req.appearance, layout.pane(side), ortho)
-                .ok_or(LoadError::Damaged)?;
+                .ok_or(LoadError::Invalid)?;
             self.prepare_track(&mut motion.player, side, &layer, &source, req.view)?;
             match req.view {
                 LoadView::Open { pin, .. } => view.camera = home.for_file(pin),
                 LoadView::RestoreMaterial(state) => {
                     view.camera = state;
-                    home = previous.ok_or(LoadError::Unavailable)?.home;
+                    home = previous.ok_or(LoadError::Access)?.home;
                 }
                 LoadView::Reload { .. } => {}
             }
             // Проверяем и сторону, которую сейчас полностью скрывает другая.
             if layout.pane(side).left == layout.pane(side).right {
-                let engine = layer.engine().ok_or(LoadError::Render)?;
+                let engine = layer.engine().ok_or(LoadError::Display)?;
                 engine.apply_state(&view.camera);
                 if !engine.render() {
-                    return Err(LoadError::Render);
+                    return Err(LoadError::Display);
                 }
             }
             let scene = Scene { version, path, bytes: source.bytes(), source, state: view.camera, home };
@@ -303,7 +303,7 @@ impl<'w> Deck<'w> {
                 if resync {
                     Self::pose(&self.models, &self.motion.player, other);
                 }
-                (LoadError::Render, req.path.clone())
+                (LoadError::Display, req.path.clone())
             }
         };
         trace.log("failed", seq, format_args!("error={:?} side={side:?} retained={}", error.0, self.has_model()));

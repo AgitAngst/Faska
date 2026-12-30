@@ -287,6 +287,7 @@ impl Viewer {
     }
 
     pub(super) fn open_on(&mut self, side: Side, path: PathBuf, bookmark: Option<CamState>, cx: &mut Context<Self>) {
+        self.leave_batch_report();
         let side = if self.scene.is_none() { Side::A } else { side };
         let keep_pair = self.mode == Mode::Compare;
         if !keep_pair {
@@ -360,6 +361,9 @@ impl Viewer {
 
     pub(super) fn dismiss_error(&mut self, cx: &mut Context<Self>) {
         if let Some(side) = self.failure_side() {
+            if side == Side::A {
+                self.leave_batch_report();
+            }
             self.tools.errors[side] = None;
             self.tools.rejected[side] = None;
         }
@@ -376,6 +380,7 @@ impl Viewer {
             return;
         }
         let pending = self.tools.pending[side].take().unwrap();
+        self.batch.accept_load(side, result.seq);
         let reload = matches!(pending.view, LoadView::Reload { .. });
         let old = self.versions();
         let (previous, prior_camera) = (self.scene_for(side).map(|s| s.version), self.scene.as_ref().map(|s| s.state));
@@ -742,6 +747,9 @@ impl Viewer {
     pub(super) fn set_panel(&mut self, next: Option<Panel>, w: &mut Window, cx: &mut Context<Self>) {
         if self.tools.capturing {
             return;
+        }
+        if next != Some(Panel::Review) {
+            self.leave_batch_report();
         }
         self.end_visit();
         self.game.why = None;

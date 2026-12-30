@@ -1,5 +1,6 @@
 //! Состояние окна и его режимов, команды и обработка результатов потока F3D.
 
+mod batch;
 mod explorer;
 mod game;
 mod library;
@@ -109,6 +110,7 @@ pub struct Viewer {
     tools: Tools,
     explorer: explorer::Explorer,
     game: game::Game,
+    batch: batch::Batch,
     locator: locator::Locator,
     motion: crate::worker::Motion,
     transport: transport::Transport,
@@ -176,7 +178,11 @@ impl Viewer {
                         let _ = weak.update_in(cx, |view, window, cx| {
                             view.query = value.to_owned();
                             view.reset_folder_selection();
-                            view.open_first_filtered(window, cx);
+                            if view.batch.page == batch::Page::Prepare {
+                                window.focus(&view.focus[batch::GRID], cx);
+                            } else {
+                                view.open_first_filtered(window, cx);
+                            }
                         });
                     }
                 })
@@ -217,6 +223,7 @@ impl Viewer {
             tools,
             explorer: explorer::Explorer::default(),
             game: game::Game::new(&focus, palette0, text0, cx),
+            batch: batch::Batch::new(&focus, palette0, text0, cx),
             motion: Default::default(),
             transport: transport::Transport::new(&focus, palette0, text0, cx),
             seek: 0,
@@ -328,6 +335,7 @@ impl Viewer {
         self.library.reading = true;
         if !self.showing_favorites() {
             self.library.matches.clear();
+            self.library.eligible = 0;
             self.queue_thumbnails();
         }
         let exts = self.extensions.clone();
@@ -375,6 +383,7 @@ impl Viewer {
         let start = Instant::now();
         let path = std::path::absolute(&path).unwrap_or(path);
         self.seq += 1;
+        self.follow_batch_load(side, &path, self.seq);
         self.invalidate_navigation();
         if side == self.selected_side() {
             self.index_folder(&path, cx);
@@ -405,6 +414,9 @@ impl Viewer {
         if self.mode == mode || self.closing {
             return;
         }
+        self.leave_batch_report();
+        self.batch.page = batch::Page::Grid;
+        self.batch.explain = false;
         self.end_visit();
         self.invalidate_navigation();
         self.game.clear();
@@ -693,7 +705,7 @@ impl Viewer {
                     }
                     Ok(Ok(None)) => {}
                     _ => {
-                        view.load = LoadState::Error(LoadError::Unavailable);
+                        view.load = LoadState::Error(LoadError::Access);
                         view.requested = None;
                     }
                 }
@@ -853,7 +865,10 @@ impl Viewer {
                     self.finish_load(*result, cx);
                 }
                 Evt::Captured(result) => self.finish_capture(result, cx),
-                Evt::ReviewReady => self.receive_review(),
+                Evt::ReviewReady => {
+                    self.receive_review();
+                    self.receive_batch(window, cx);
+                }
                 Evt::Frozen { ticket, motion } => {
                     if ticket.versions == self.versions() {
                         self.accept_motion(*motion);
@@ -987,7 +1002,10 @@ impl Viewer {
                 return;
             }
             cx.notify();
-        } else if self.library_key(event, window, cx) || self.tools_key(event, window, cx) {
+        } else if self.batch_key(event, window, cx)
+            || self.library_key(event, window, cx)
+            || self.tools_key(event, window, cx)
+        {
             // Ввод в панели и команды инструментов обработаны до клавиш сцены.
         } else if key.modifiers.control && !key.modifiers.alt && matches!(key.key.as_str(), "i" | "I" | "ш" | "Ш") {
             if self.mode == Mode::Inspect {
@@ -1004,6 +1022,7 @@ impl Viewer {
                 self.set_mode(Mode::Folder, window, cx);
             }
         } else if self.mode == Mode::Folder
+            && self.batch.page == batch::Page::Grid
             && key.key == "enter"
             && window.focused(cx) == Some(self.search_focus.clone())
         {

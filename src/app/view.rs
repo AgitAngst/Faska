@@ -1,12 +1,13 @@
 //! Окно Anvil. Интерактивные элементы вынесены за границы нативной поверхности.
 
 use super::{
-    InspectKind, LoadState, Mode, Viewer, explorer, locator,
+    InspectKind, LoadState, Mode, Viewer, batch, explorer, game, locator,
     text::{self, Text},
     tools::{self, BookAction, Panel},
 };
 use faska::compare::{Display, Side};
 mod caption;
+mod folder_review;
 mod library;
 mod panels;
 mod review;
@@ -33,6 +34,7 @@ use std::path::Path;
 
 pub(super) const VIEWPORT: usize = 0;
 pub(super) const FOLDER: usize = 28;
+const REFRESH_FOLDER: usize = 275;
 const CLOSE_HELP: usize = 25;
 const INSPECT_TAB: usize = 30;
 const ORIGINAL: usize = 31;
@@ -47,7 +49,8 @@ const INFO_LIGHT: usize = 39;
 const INSPECT_HOME: usize = 40;
 const INSPECT_RESET: usize = 41;
 const COPY_PATH: usize = 42;
-pub(super) const FOCUS_COUNT: usize = locator::END;
+const RETRY_LOAD: usize = 46;
+pub(super) const FOCUS_COUNT: usize = batch::END;
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".", env!("FASKA_BUILD"));
 const CUBE_SIDE: f64 = 52.0;
 const CUBE_BOX: f32 = 96.0;
@@ -311,7 +314,14 @@ impl Viewer {
 
     fn status(&self, p: Palette, t: &Text, lang: Lang, cx: &Context<Self>) -> Div {
         let mut details = div().min_w(px(0.0)).flex_1().overflow_hidden();
-        if self.showing_favorites()
+        if self.batch.page == batch::Page::Summary
+            && let Some(run) = &self.batch.run
+        {
+            let found = folder_review::count_of(t, run.visible().len(), run.models().len(), lang == Lang::Ru);
+            details = details.child(mono(p, "summary-count", format!("{}: {found}", t.batch_found)).color(p.text));
+        } else if self.batch.page == batch::Page::Prepare {
+            details = details.child(note(p, "summary-formats", t.batch_formats));
+        } else if self.showing_favorites()
             && let Some(entry) = self.matched(self.folder_sel)
         {
             details =
@@ -340,7 +350,10 @@ impl Viewer {
                         .color(p.text),
                 );
             }
-            bar = bar.child(note(p, "folder-hints", t.folder_keys_hint));
+            if self.batch.page != batch::Page::Prepare {
+                let hint = if self.batch.page == batch::Page::Summary { t.batch_list_hint } else { t.folder_keys_hint };
+                bar = bar.child(note(p, "folder-hints", hint));
+            }
         } else if self.tools.panel != Some(Panel::Capture)
             && let Some(tools::Message::Capture(result)) = self.tools.message
         {
@@ -414,7 +427,7 @@ impl Viewer {
                     .when(self.failure_side().is_some(), |bar| {
                         bar.child(
                             Button::secondary(p, "retry-load", t.retry)
-                                .focus(self.h(46))
+                                .focus(self.h(RETRY_LOAD))
                                 .on_click(cx, |v, _, cx| v.retry_load(cx)),
                         )
                     })
@@ -474,7 +487,7 @@ impl Viewer {
         if self.failure_side().is_some() {
             body = body.child(
                 Button::secondary(p, "retry-empty", t.retry)
-                    .focus(self.h(46))
+                    .focus(self.h(RETRY_LOAD))
                     .on_click(cx, |v, _, cx| v.retry_load(cx)),
             );
         }
@@ -1125,6 +1138,9 @@ impl Viewer {
             (t.reload, "F5"),
             (t.photo_keys, "Ctrl+S / Ctrl+Shift+C"),
             (t.folder_select, "↑↓←→ / Enter"),
+            (t.batch_keys, "Ctrl+G / Ctrl+Shift+G"),
+            (t.batch_report_keys, "Enter / Ctrl+Shift+S"),
+            (t.batch_back, "Alt+←"),
             (t.favorites_keys, "Ctrl+D / Ctrl+Shift+D"),
             (t.refresh_list, "F5"),
             (t.pin, "P"),
@@ -1176,21 +1192,58 @@ impl Viewer {
     }
 }
 
-impl Render for Viewer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // При F5, автообновлении или смене позы кнопка подсветки исчезает.
-        // У оставшегося без родителя фокуса не сработают даже F5 и Esc.
-        if self.locator.visit.is_none()
-            && self.mode != Mode::Folder
-            && !self.help.is_open()
-            && let Some(focus) = window.focused(cx)
-            && self.focus[locator::BACK..].contains(&focus)
+impl Viewer {
+    // После ответа фоновой службы или закрытия справки команда может исчезнуть.
+    // Если оставить на ней фокус, окно перестанет получать даже Esc и F5.
+    fn restore_command_focus(&self, t: &Text, window: &mut Window, cx: &mut Context<Self>) {
+        if self.help.is_open() || self.closing {
+            return;
+        }
+        let Some(focus) = window.focused(cx) else { return };
+        let retry_hidden = focus == self.focus[RETRY_LOAD] && !matches!(self.load, LoadState::Error(_));
+        if self.mode == Mode::Folder {
+            match self.batch.page {
+                batch::Page::Summary => {
+                    if let Some(run) = &self.batch.run
+                        && ((focus == self.focus[batch::CANCEL] && !self.batch.busy())
+                            || (run.selected().is_none() && self.focus[batch::LIST..=batch::OPEN].contains(&focus)))
+                    {
+                        self.focus_batch_list(window, cx);
+                    }
+                }
+                batch::Page::Prepare | batch::Page::Grid => {
+                    let refresh_busy = if self.showing_favorites() { self.library.busy } else { self.library.reading };
+                    if retry_hidden
+                        || (focus == self.focus[FOLDER] && self.library.matches.is_empty())
+                        || (focus == self.focus[REFRESH_FOLDER] && refresh_busy)
+                        || ((focus == self.focus[batch::PREPARE] || focus == self.focus[batch::START])
+                            && self.batch_block(t).is_some())
+                    {
+                        window.focus(&self.search_focus, cx);
+                    }
+                }
+            }
+            return;
+        }
+        let results_hidden = self.tools.panel == Some(Panel::Review)
+            && self.game.results[self.game.side].is_none()
+            && (self.focus[game::QUERY..game::LIMITS].contains(&focus)
+                || self.focus[locator::SHOW..locator::BACK].contains(&focus));
+        if retry_hidden
+            || results_hidden
+            || (self.locator.visit.is_none() && self.focus[locator::BACK..locator::END].contains(&focus))
         {
             window.focus(&self.focus[VIEWPORT], cx);
         }
+    }
+}
+
+impl Render for Viewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = KitSettings::of(cx);
         let p = settings.palette(window);
         let t = text::get(settings.language);
+        self.restore_command_focus(t, window, cx);
         self.send_guides(p, window);
         let bg = scene_bg(p);
         if self.last_bg != Some(bg) {
@@ -1212,6 +1265,11 @@ impl Render for Viewer {
         if self.search_applied != Some(applied) {
             self.transport.localize(p, t, cx);
             self.game.localize(p, t, settings.language, cx);
+            self.batch.search.update(cx, |input, cx| {
+                input.set_palette(p, cx);
+                input.set_localization(t.batch_search, t.name_label, cx);
+                input.set_clear_name(t.clear_search, cx);
+            });
             self.search_applied = Some(applied);
             self.search.update(cx, |input, cx| {
                 input.set_palette(p, cx);
@@ -1251,12 +1309,18 @@ impl Render for Viewer {
         if !self.only {
             root = root.child(self.header(p, t, settings, cx));
             if self.mode == Mode::Folder {
-                root = root.child(self.folder_toolbar(p, t, cx));
-                if self.library.cache_open {
-                    root = root.child(self.cache_panel(p, t, settings.language, cx));
+                if self.batch.page == batch::Page::Grid {
+                    root = root.child(self.folder_toolbar(p, t, cx));
+                    if self.library.cache_open {
+                        root = root.child(self.cache_panel(p, t, settings.language, cx));
+                    }
+                    root = root.child(self.batch_commands(p, t, settings.language == Lang::Ru, cx));
                 }
             } else {
                 root = root.child(self.toolbar(p, t, cx));
+                if self.batch.linked() {
+                    root = root.child(self.report_origin(p, t, cx));
+                }
                 if self.mode == Mode::Compare {
                     root = root.child(self.comparison_bar(p, t, cx));
                 }
@@ -1274,15 +1338,23 @@ impl Render for Viewer {
                 );
             }
         }
-        if let Some(notice) = self.notice(p, t, cx) {
+        if (self.closing || self.batch.page == batch::Page::Grid)
+            && let Some(notice) = self.notice(p, t, cx)
+        {
             root = root.child(notice);
         } else if !self.only
+            && self.batch.page == batch::Page::Grid
             && let Some(notice) = self.library_notice(p, t, cx)
         {
             root = root.child(notice);
         }
         if self.mode == Mode::Folder {
-            root = root.child(self.folder_grid(p, t, settings.language, window, cx));
+            if self.batch.page == batch::Page::Grid {
+                root = root.child(self.folder_grid(p, t, settings.language, window, cx));
+            } else {
+                self.visible_cards(vec![], window);
+                root = root.child(self.batch_view(p, t, settings.language == Lang::Ru, cx));
+            }
         } else {
             let mut content = div().flex_1().min_h(px(0.0)).w_full().flex().flex_row().child(self.viewport(p, t, cx));
             if !self.only {

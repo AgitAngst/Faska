@@ -66,22 +66,56 @@ def slider(start, end, *, skin):
     return scene, data
 
 
-def generate(root):
-    root.mkdir()
-    gallery = root / "Gallery"
-    gallery.mkdir()
-    for i in range(300):
-        with (gallery / f"Sample {i:03d}.obj").open("x", encoding="ascii") as out:
-            out.write(f"v -1 -1 0\nv 1 -1 0\nv {i / 300:.5f} 1 0\nf 1 2 3\n")
-
-    a, data = slider(1, 3, skin=False)
-    header = json.dumps(a, separators=(",", ":")).encode("ascii")
+def write_glb(path, scene, data):
+    header = json.dumps(scene, separators=(",", ":")).encode("ascii")
     header += b" " * (-len(header) % 4)
-    with (root / "A.glb").open("xb") as out:
+    with path.open("xb") as out:
         out.write(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(header) + len(data), len(header), b"JSON"))
         out.write(header)
         out.write(struct.pack("<I4s", len(data), b"BIN\0"))
         out.write(data)
+
+
+def heavy_grid():
+    """Миллион треугольников в одном примитиве, по два на ячейку сетки."""
+    width, height = 1000, 500
+    vertices = (width + 1) * (height + 1)
+    indices = 6 * width * height
+    offset = 12 * vertices
+    data = bytearray(offset + 4 * indices)
+    for y in range(height + 1):
+        for x in range(width + 1):
+            i = y * (width + 1) + x
+            struct.pack_into("<3f", data, 12 * i, x, y, 0)
+            if x < width and y < height:
+                j = i + width + 1
+                struct.pack_into("<6I", data, offset + 24 * (y * width + x), i, i + 1, j + 1, i, j + 1, j)
+    scene = {
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "accessors": [
+            dict(bufferView=0, componentType=5126, type="VEC3", count=vertices, min=[0, 0, 0], max=[width, height, 0]),
+            dict(bufferView=1, componentType=5125, type="SCALAR", count=indices),
+        ],
+        "bufferViews": [dict(buffer=0, byteLength=offset), dict(buffer=0, byteOffset=offset, byteLength=4 * indices)],
+        "buffers": [{"byteLength": len(data)}],
+    }
+    return scene, data
+
+
+def generate(root, *, heavy=False):
+    root.mkdir()
+    gallery = root / "Gallery"
+    gallery.mkdir()
+    for i in range(300):
+        if heavy and i == 1:
+            write_glb(gallery / "Sample 001.glb", *heavy_grid())
+            continue
+        with (gallery / f"Sample {i:03d}.obj").open("x", encoding="ascii") as out:
+            out.write(f"v -1 -1 0\nv 1 -1 0\nv {i / 300:.5f} 1 0\nf 1 2 3\n")
+
+    a, data = slider(1, 3, skin=False)
+    write_glb(root / "A.glb", a, data)
 
     # Отдельный файл для поиска, перелистывания и повторного открытия панелей.
     (root / "Clips").mkdir()
@@ -105,11 +139,12 @@ def generate(root):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate 300 OBJ files, a comparison pair and a clip search sample.")
+    parser = argparse.ArgumentParser(description="Generate 300 models, a comparison pair and a clip search sample.")
     parser.add_argument("directory", type=Path, help="A new directory under an existing folder")
+    parser.add_argument("--heavy", action="store_true", help="Use a one-million-triangle GLB for the second model")
     args = parser.parse_args()
     try:
-        generate(args.directory)
+        generate(args.directory, heavy=args.heavy)
     except OSError as error:
         parser.error(str(error))
     print("Created Gallery, A.glb, Clips/Set.gltf, Before/B.gltf and After/B.gltf.")

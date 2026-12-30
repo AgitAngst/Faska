@@ -32,7 +32,7 @@ impl UniformListDecoration for Visible {
     }
 }
 
-fn band(p: Palette) -> Div {
+pub(super) fn band(p: Palette) -> Div {
     row()
         .flex_none()
         .w_full()
@@ -208,7 +208,7 @@ impl Viewer {
             .child(selector)
             .child(
                 IconButton::new(p, "refresh-list", Icon::Refresh, t.refresh_folder)
-                    .focus(self.h(275))
+                    .focus(self.h(REFRESH_FOLDER))
                     .disabled(if saved { self.library.busy } else { self.library.reading })
                     .on_click(cx, |v, _, cx| v.refresh_library(cx)),
             )

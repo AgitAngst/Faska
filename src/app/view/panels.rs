@@ -41,7 +41,7 @@ impl Viewer {
             .chain(68..tools::BOOK_FIRST + tools::PAGE)
             .chain(100..180)
             .chain(explorer::OPEN..=explorer::REMOVE)
-            .chain(super::locator::SHOW..FOCUS_COUNT)
+            .chain(super::locator::SHOW..super::locator::END)
         {
             cx.on_focus(&self.focus[index], window, move |this, w, cx| {
                 if w.last_input_was_keyboard() && this.tools.panel.is_some() {

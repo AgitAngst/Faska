@@ -16,7 +16,7 @@ impl Deck<'_> {
         source: &Snapshot,
         view: LoadView,
     ) -> Result<(), LoadError> {
-        let engine = layer.engine().ok_or(LoadError::Render)?;
+        let engine = layer.engine().ok_or(LoadError::Display)?;
         let mut track = engine.track(source);
         let old = &self.motion.player.tracks[side];
         let restore = matches!(view, LoadView::RestoreMaterial(_));
@@ -50,7 +50,7 @@ impl Deck<'_> {
             }
         }
         if restore && track.selected != old.selected {
-            return Err(LoadError::Render);
+            return Err(LoadError::Display);
         }
         if track.unavailable {
             player.problem = Some(Problem::Unavailable);

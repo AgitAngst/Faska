@@ -94,6 +94,29 @@ a complete uncompressed fallback for analysis. Skipped checks and estimates
 are marked in the report. See the [format matrix and report schema](https://github.com/AgitAngst/Faska/blob/main/docs/guide/audit.md)
 for details in Russian.
 
+## Check a folder
+
+Open **Folder**, optionally search for a name or extension such as `.obj`,
+then choose **Check models…** (**Ctrl+G**). Check the folder, file counts
+and saved limits before pressing **Start**. Faska includes every matching
+GLB, glTF, OBJ, STL, PLY and FBX file in the grid, including off-screen files.
+Subfolders and Favorites are excluded.
+
+- The list and limits stay fixed. Each model and its local resources are
+  read when its turn comes. Keep browsing while the check runs. In the grid,
+  **Ctrl+Shift+G** returns to the latest summary.
+- Search the summary with **Ctrl+F**. A model can have both errors and
+  warnings, or some skipped checks. The filter counts refer to models.
+  The numbers on each row count individual checks.
+- Select a processed file and press **Enter** to open a fresh report using
+  the current limits. This opens the model in View and can replace a comparison.
+  Use **Back to folder summary** (**Alt+←**) to return. After fixing a file,
+  **Recheck** updates just that row using the original limits.
+- **Cancel** keeps the results already received. Once processing stops,
+  **Ctrl+Shift+S** saves the entire list, including files with no result,
+  as `faska.folder-review` version 1 JSON. It includes file names without
+  directory paths. Save before starting another check or closing the window.
+
 ## Work with revisions
 
 - Enable **Tools → Auto-reload** to see a new export. **F5** reloads the selected

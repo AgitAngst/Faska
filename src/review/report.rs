@@ -122,7 +122,7 @@ impl Evaluation {
 
 /// Сообщения проверок не включают пути или строки ошибок ОС. Дополнительная
 /// защита на границе вывода на случай нового читателя со свободным текстом.
-fn public(s: &str) -> &str {
+pub(super) fn public(s: &str) -> &str {
     if s.contains(['\\', '\0'])
         || s.contains(":/")
         || s.contains("//")
@@ -137,7 +137,7 @@ fn public(s: &str) -> &str {
     }
 }
 
-fn reason(row: &Finding, ru: bool) -> &str {
+pub(super) fn reason(row: &Finding, ru: bool) -> &str {
     public(if ru { &row.ru } else { &row.en })
 }
 

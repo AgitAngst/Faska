@@ -10,7 +10,7 @@ fn column() -> Div {
     div().flex_none().w_full().flex().flex_col().gap(px(sizes::GAP_Y))
 }
 
-fn label(t: &Text, status: Status) -> &'static str {
+pub(super) fn label(t: &Text, status: Status) -> &'static str {
     match status {
         Status::Passed => t.check_ready,
         Status::Warning => t.check_warning,
@@ -20,7 +20,7 @@ fn label(t: &Text, status: Status) -> &'static str {
     }
 }
 
-fn tone(p: Palette, status: Status) -> Rgba {
+pub(super) fn tone(p: Palette, status: Status) -> Rgba {
     let color = match status {
         Status::Passed => p.success,
         Status::Error => p.danger,

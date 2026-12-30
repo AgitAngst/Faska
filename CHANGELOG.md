@@ -1,5 +1,96 @@
 # Changelog
 
+## 0.7.0
+
+Use **Folder → Check models…** to review a group of game assets against
+the same limits. Find a problem in the summary, inspect it on the model,
+then recheck just the file you fixed.
+
+### Choose the files and limits
+
+- **Ctrl+G** in the folder grid opens a confirmation page with the folder,
+  search, number of eligible files, excluded formats and active limits.
+  Edit the query before starting. An empty query includes the whole grid.
+- Include every matching GLB, glTF, OBJ, STL, PLY and FBX file, even if
+  it is off screen or its preview failed. Subfolders and Favorites stay
+  outside the check. Referenced textures, buffers and material libraries
+  are read as dependencies.
+- Use the saved profile, including explicit zero limits. Unsaved edits
+  stay out of the run. A missing profile uses standard checks. For a
+  damaged, inaccessible or newer profile, retry reading it or explicitly
+  continue without limits. The profile file stays untouched.
+
+### Follow the review
+
+- Review one model at a time in the background. The order and limits are
+  fixed at launch. Each model and its local resources are read at its turn,
+  so changes to a shared texture can affect later files. Source analysis
+  runs independently of preview generation and does not test F3D rendering.
+- Keep browsing, change the language or switch folders. **Ctrl+Shift+G**
+  in the grid returns to the latest summary. Individual A/B reviews take
+  priority between files. Cancelling one review leaves the other running.
+- See progress, the current file and completed results. **Cancel** keeps
+  accepted results and marks the remaining files **No result**. A read
+  error counts as a processed file. Processing continues with the next one.
+- Filter by errors, warnings, skipped checks, passed models or missing
+  results. Search by name or extension within the selected group. The
+  counts cover all models and may overlap. Each row shows its own check
+  counts, main issue, completeness, scene triangles including instances
+  and estimated RGBA8 texture memory. A dash distinguishes missing data
+  from zero.
+
+### Inspect, fix and share
+
+- **Open report** or **Enter** reads the file and its dependencies again,
+  even if the path is already open. The report uses the current limits.
+  Separate messages flag changed sources, missing copies and different
+  limits. A failed import keeps the last good scene. Highlights use only
+  findings from the displayed version.
+- **Back to folder summary** or **Alt+←** restores the row, search, filter
+  and scroll position. After completion or cancellation, **Recheck** reads
+  one processed file with the original limits. A new read error replaces
+  stale numbers. Cancelling a recheck keeps the previous result.
+- **Save summary as JSON…** (**Ctrl+Shift+S**) writes a new local file
+  using `faska.folder-review` version 1. It includes the profile, language,
+  completion state, counts and every file in the original order. Unprocessed
+  files have a null result. Search text, paths and internal identifiers
+  stay out of the export. Existing files are never replaced.
+
+### Upgrade and limitations
+
+- Only the latest summary is kept in the window. Save it before starting
+  another review or closing Faska. Folder review does not monitor the
+  directory for subsequent changes.
+- The detailed `faska.game-review` version 1 report, clipboard text, profile,
+  bookmarks, favorites and thumbnail cache keep their existing formats.
+  No migration or additional dependencies are required. Extract the Windows
+  x64 ZIP and keep F3D 3.5.0 installed separately.
+
+### Verification
+
+- Compared folder and individual checks on all six formats, including a
+  1,000-triangle limit with 1,000 and 1,001 instanced triangles. Verified
+  partial results for missing textures and unavailable dependencies.
+- Cancelled before the first result and after seven of ten files. Verified
+  that cancelling a recheck preserves the previous row and that exporting
+  a filtered summary still includes every file in the original order.
+- Tested the full workflow, from choosing files to inspecting a UV overlap
+  and rechecking a fix, in English and Russian, in all three theme settings
+  and at two window sizes. Checked keyboard focus on return and after a
+  folder refresh.
+- Ran two 300-model sets with empty and populated thumbnail caches, including
+  a million-triangle GLB. Each set produced the same summary on both passes.
+  The folder worker held at most one temporary copy and released all 2,414
+  copies across twelve runs. An individual review waits for the current file
+  to finish, which can take several seconds on a large mesh.
+- Added `--heavy` to `scripts/review_samples.py` to reproduce the larger
+  test set. Running the script without this option produces the same files
+  as in 0.6.0. Both modes require a new output directory.
+- Compared detailed JSON and clipboard text with 0.6.0 in both languages.
+  Opened bookmarks written by 0.4.0.14 in 0.7.0 and vice versa.
+- Passed 220 local tests and 12 additional WGL tests with F3D 3.5.0 on
+  Windows x64. Formatting and Clippy checks passed, including Clippy for Linux.
+
 ## 0.6.0
 
 Open **Game asset review** with **Ctrl+G**, choose **Findings** and select **Show on
