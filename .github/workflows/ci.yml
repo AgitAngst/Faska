@@ -54,9 +54,9 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           for revision in \
-            940670c71f61d7193b3c00f71a1c5cf94592db45 \
-            9886484c6093b42ac6d34d9c91e910bc6d2a1a67 \
-            c18de0c4baf2eaa422a1b0e91d3bb19b633415b9; do
+            1880dd46bb1ac6a750a5fabc329c4a95b73b6779 \
+            5c987c70ea69652535968a1092d8b65f04e856d6 \
+            2b35deed8bd4b614594087c8518a69facddab382; do
             echo "::group::F3D UI $revision"
             dir="$RUNNER_TEMP/f3d-ui-$revision"
             git worktree add --quiet --detach "$dir" "$revision"
